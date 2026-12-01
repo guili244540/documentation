@@ -35,6 +35,12 @@ branch that was already merged into `main` (with or without a PR) or deleted,
 the agent must warn the owner about the risk above and ask for confirmation
 before committing or pushing to that branch.
 
+# README sync
+
+After any change, check the information in `README.md` against the actual
+code and update it accordingly, so `README.md` always stays in sync with the
+code (workflow names, retention ages, run commands, and so on).
+
 # Spec and plan files
 
 Before starting an implementation, create `SPEC.md` (requirements,
