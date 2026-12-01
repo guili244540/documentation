@@ -68,11 +68,11 @@ GITHUB_API_RATE_LIMIT = workflows.RateLimit(
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 #: Signed-URL lifetime in hours: the shortest the Files API accepts (valid range 1-168 h).
-#: The retention purge (PURGE_MAX_AGE) bounds the effective link lifetime to <= 10 min anyway.
+#: The retention purge (PURGE_MAX_AGE) bounds the effective link lifetime to <= 35 min anyway.
 SIGNED_URL_EXPIRY_HOURS = 1
 
 #: Files API uploads older than this are deleted by the ``purge-testlog-files`` cron (R8/C11).
-PURGE_MAX_AGE = timedelta(minutes=5)
+PURGE_MAX_AGE = timedelta(minutes=30)
 
 
 class NewTestEntry(BaseModel):
@@ -507,7 +507,7 @@ async def publish_testlog_file(params: PublishTestLogFileInput) -> PublishedFile
     with workspace visibility, so any workspace member can download it with their own token from
     ``/v1/files/{file_id}/content`` — ``file_id`` alone is not a capability. A short-lived signed
     URL (shortest TTL the API accepts) is minted next to it for clickable chat links; the
-    retention purge bounds the effective link lifetime to ≤ 10 min. Results are cached by blob
+    retention purge bounds the effective link lifetime to ≤ 35 min. Results are cached by blob
     sha — an unchanged file is not re-uploaded — and when the blob changes the superseded upload
     is deleted best-effort. On a cache hit the file's existence is checked
     (``files.retrieve_async``): a 404 (e.g. a manual deletion outside the worker) evicts the id
@@ -644,7 +644,7 @@ class PurgeTestLogFilesInput(BaseModel):
 
 @workflows.workflow.define(name="purge-testlog-files")
 class PurgeTestLogFiles:
-    """Retention cron (R8/C11): purge the worker's Files API uploads older than 5 min.
+    """Retention cron (R8/C11): purge the worker's Files API uploads older than 30 min.
 
     The schedule itself is not declared here — ``@workflow.define(schedules=...)`` is deprecated
     and the worker registers no schedules (see ``entrypoints/worker.py``); the ``*/5 * * * *``
