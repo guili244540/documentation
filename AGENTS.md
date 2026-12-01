@@ -30,6 +30,11 @@ This avoids a common failure mode: the owner merges a PR while the agent
 is still working, so a later commit lands on a dead branch and never
 reaches `main`.
 
+The owner can overrule these rules. When the owner asks to keep working on a
+branch that was already merged into `main` (with or without a PR) or deleted,
+the agent must warn the owner about the risk above and ask for confirmation
+before committing or pushing to that branch.
+
 # Spec and plan files
 
 Before starting an implementation, create `SPEC.md` (requirements,
