@@ -15,7 +15,7 @@ A place to keep track and evaluate our chat for reuse.
 
 - `update-github-log` — appends a new row to the `Test Log` sheet, or updates an existing `Test ID` row in place (`update_existing`); `dry_run` plans the change without committing. Run shape: `read_testlog` (GET the workbook) → dry-run gate → `commit_testlog` (edit with openpyxl, PUT using the blob sha as an optimistic lock) → `verify_testlog` (GET the file back and confirm the row landed).
 - `download-testlog` — read-only sibling that returns the current workbook as base64 plus file name, blob sha, size and the existing/next Test IDs, through the same `read_testlog` activity, so the chat can publish it as a downloadable artifact.
-- `purge-testlog-files` — retention cron (runs every 5 min on a schedule created through the Workflows schedules API at deploy time, not via `@workflow.define`): deletes the worker's own Files API uploads older than 30 min, so a published workbook lives at most ~35 min.
+- `purge-testlog-files` — retention cron (runs every 5 min on a schedule created through the Workflows schedules API at deploy time, not via `@workflow.define`): deletes the worker's own Files API uploads older than 30 min, so a published workbook lives at most ~35 min. The registry of uploaded ids is process-local: after a worker restart it is empty, so uploads from before the restart are orphaned — the purge only ever deletes ids in its own registry, never other files, so those orphans live until manual deletion.
 
 **Design rules.**
 

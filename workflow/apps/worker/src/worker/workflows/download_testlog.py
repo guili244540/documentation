@@ -14,7 +14,7 @@ publishes the workbook to the Mistral Files API and returns its ``file_id`` plus
 short-lived ``signed_url``, so a caller with a workspace token can download it
 directly via ``/v1/files/{file_id}/content`` without the chat, and the chat can show
 the signed URL as a clickable link (it dies with the file: the purge cron deletes the
-upload after at most ~10 min). The file name comes from
+upload after 30 min + the purge cron delay of a few min ). The file name comes from
 the activity too: deterministic workflow code must not read the environment.
 """
 
