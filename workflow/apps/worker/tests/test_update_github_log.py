@@ -188,6 +188,24 @@ def install_fake_files(monkeypatch: pytest.MonkeyPatch, fake: FakeFilesAPI) -> N
     monkeypatch.setattr(update_github_log, "_published_registry", {})
 
 
+def error_text(error: BaseException) -> str:
+    """All text along the exception cause chain.
+
+    temporalio wraps application errors: ``handle.result()`` raises
+    ``WorkflowFailureError("Workflow execution failed")`` with the real error in
+    ``__cause__``, so ``pytest.raises(match=...)`` alone never sees the app's message.
+    """
+    parts: list[str] = []
+    current: BaseException | None = error
+    while current is not None:
+        parts.append(str(current))
+        message = getattr(current, "message", None)
+        if message:
+            parts.append(str(message))
+        current = current.__cause__
+    return "\n".join(parts)
+
+
 async def start_and_run(temporal_env, input: dict) -> dict:
     async with create_test_worker(
         temporal_env,
@@ -294,10 +312,11 @@ async def test_duplicate_test_id_fails_the_run(
     fake = FakeGitHub(make_workbook_b64([[1, None, "old", None, None, 5]]))
     install_fake_github(monkeypatch, fake)
 
-    with pytest.raises(Exception, match="Test ID 1 already exists"):
+    with pytest.raises(Exception) as exc_info:
         await start_and_run(
             temporal_env, {"entry": {"question": "Dup", "quality": 3, "test_id": 1}}
         )
+    assert "Test ID 1 already exists" in error_text(exc_info.value)
 
     assert fake.put_payloads == []
 
@@ -322,11 +341,12 @@ async def test_unknown_service_team_is_rejected(
     fake = FakeGitHub(make_workbook_b64([[1, None, "old", None, None, 5]]))
     install_fake_github(monkeypatch, fake)
 
-    with pytest.raises(Exception, match="invalid_service_team"):
+    with pytest.raises(Exception) as exc_info:
         await start_and_run(
             temporal_env,
             {"entry": {"question": "Who?", "quality": 5, "service_team": "Zen Team"}},
         )
+    assert "invalid_service_team" in error_text(exc_info.value)
 
     assert fake.put_payloads == []
 
@@ -343,10 +363,11 @@ async def test_missing_headers_fail_the_read(
     fake = FakeGitHub(base64.b64encode(buffer.getvalue()).decode("ascii"))
     install_fake_github(monkeypatch, fake)
 
-    with pytest.raises(Exception, match="unexpected_sheet_structure"):
+    with pytest.raises(Exception) as exc_info:
         await start_and_run(
             temporal_env, {"entry": {"question": "?", "quality": 5}, "dry_run": True}
         )
+    assert "unexpected_sheet_structure" in error_text(exc_info.value)
 
 
 async def test_update_existing_test_id_fills_fields_in_place(
@@ -404,16 +425,18 @@ async def test_update_requires_existing_explicit_test_id(
     fake = FakeGitHub(make_workbook_b64([[1, None, "old", None, None, 5]]))
     install_fake_github(monkeypatch, fake)
 
-    with pytest.raises(Exception, match="not found in the log"):
+    with pytest.raises(Exception) as exc_info:
         await start_and_run(
             temporal_env,
             {"entry": {"question": "Missing", "quality": 4, "test_id": 9}, "update_existing": True},
         )
+    assert "not found in the log" in error_text(exc_info.value)
 
-    with pytest.raises(Exception, match="explicit test_id"):
+    with pytest.raises(Exception) as exc_info:
         await start_and_run(
             temporal_env, {"entry": {"question": "No id", "quality": 4}, "update_existing": True}
         )
+    assert "explicit test_id" in error_text(exc_info.value)
 
     assert fake.put_payloads == []
 

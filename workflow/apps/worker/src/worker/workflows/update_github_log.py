@@ -849,11 +849,17 @@ class UpdateGitHubLog:
         test_id = entry.test_id if entry.test_id is not None else state.next_test_id
         if data.update_existing:
             if entry.test_id is None:
-                raise ValueError("Updating requires an explicit test_id in the entry")
+                raise workflows.WorkflowError(
+                    "Updating requires an explicit test_id in the entry", non_retryable=True
+                )
             if test_id not in state.existing_test_ids:
-                raise ValueError(f"Test ID {test_id} not found in the log")
+                raise workflows.WorkflowError(
+                    f"Test ID {test_id} not found in the log", non_retryable=True
+                )
         elif test_id in state.existing_test_ids:
-            raise ValueError(f"Test ID {test_id} already exists in the log")
+            raise workflows.WorkflowError(
+                f"Test ID {test_id} already exists in the log", non_retryable=True
+            )
         message = data.commit_message or (
             f"Add test {test_id}: '{question[:80]}' (quality {entry.quality})"
         )
@@ -883,7 +889,9 @@ class UpdateGitHubLog:
             )
         )
         if not verify.verified:
-            raise ValueError(f"Commit verification failed: {verify.detail}")
+            raise workflows.WorkflowError(
+                f"Commit verification failed: {verify.detail}", non_retryable=True
+            )
         return UpdateGitHubLogOutput(
             dry_run=False,
             test_id=test_id,
