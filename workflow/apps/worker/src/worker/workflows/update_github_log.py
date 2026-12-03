@@ -427,7 +427,6 @@ def _last_data_row(ws: object, header_row: int) -> int:
 class PublishTestLogFileInput(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
     base64_content: str
-    blob_sha: str
     file_name: str
 
 
@@ -438,27 +437,12 @@ class PublishedFile(BaseModel):
     signed_url: str = ""
 
 
-#: blob sha -> published file, so an unchanged workbook is not re-uploaded (per worker process).
-_file_id_cache: dict[str, PublishedFile] = {}
-#: The currently published upload, so a changed blob supersedes (deletes) it.
-_last_published_file_id: str | None = None
 #: file_id -> upload time (epoch seconds): the process-local registry the purge cron deletes from.
 _published_registry: dict[str, float] = {}
 
 
 def _now() -> float:
     return time.time()
-
-
-def _forget_published_file(file_id: str) -> None:
-    """Drop a file id from the purge registry, the blob-sha cache and the superseded tracker."""
-    global _last_published_file_id
-    _published_registry.pop(file_id, None)
-    for blob_sha, published in list(_file_id_cache.items()):
-        if published.file_id == file_id:
-            del _file_id_cache[blob_sha]
-    if _last_published_file_id == file_id:
-        _last_published_file_id = None
 
 
 async def _refresh_signed_url(client: object, published: PublishedFile, logger) -> PublishedFile:
@@ -506,39 +490,18 @@ async def publish_testlog_file(params: PublishTestLogFileInput) -> PublishedFile
     token is scoped to the Workflows control plane and ``/v1/files`` refuses it) and published
     with workspace visibility, so any workspace member can download it with their own token from
     ``/v1/files/{file_id}/content`` — ``file_id`` alone is not a capability. A short-lived signed
-    URL (shortest TTL the API accepts) is minted next to it for clickable chat links; the
-    retention purge bounds the effective link lifetime to ≤ 35 min. Results are cached by blob
-    sha — an unchanged file is not re-uploaded — and when the blob changes the superseded upload
-    is deleted best-effort. On a cache hit the file's existence is checked
-    (``files.retrieve_async``): a 404 (e.g. a manual deletion outside the worker) evicts the id
-    from the cache/registry and re-uploads, any other error keeps the cached reference, and the
-    signed URL is re-minted so the returned link always has the full TTL. Every upload is
-    registered for the purge. A Mistral API call, so it stays out of
-    ``GITHUB_API_RATE_LIMIT``. Any upload failure resolves to an empty ``PublishedFile`` so the
-    inline artifact path keeps working; a signed-URL failure only empties ``signed_url``; the
-    key/token never appears in the result or the logs.
+    URL (shortest TTL the API accepts) is minted next to it for clickable chat links. Every call
+    uploads a fresh copy — no caching, no eager deletion of previous uploads — so each returned
+    link has the full retention window; the retention purge is the only cleanup and bounds the
+    effective link lifetime to ≤ 35 min. Every upload is registered for the purge. A Mistral API
+    call, so it stays out of ``GITHUB_API_RATE_LIMIT``. Any upload failure resolves to an empty
+    ``PublishedFile`` so the inline artifact path keeps working; a signed-URL failure only
+    empties ``signed_url``; the key/token never appears in the result or the logs.
     """
     import base64
     import structlog
 
     logger = structlog.get_logger("workflows.publish_testlog_file")
-    cached = _file_id_cache.get(params.blob_sha)
-    if cached and cached.file_id:
-        client = _files_client()
-        try:
-            await client.files.retrieve_async(file_id=cached.file_id)
-        except Exception as error:
-            if getattr(error, "status_code", None) != 404:
-                # Transient or inconclusive: keep the cached reference, refresh only the link.
-                return await _refresh_signed_url(client, cached, logger)
-            logger.info(
-                "publish_testlog_file: cached upload is gone, re-uploading",
-                file_id=cached.file_id,
-                blob_sha=params.blob_sha,
-            )
-            _forget_published_file(cached.file_id)
-        else:
-            return await _refresh_signed_url(client, cached, logger)
     try:
         client = _files_client()
         content = base64.b64decode(params.base64_content)
@@ -553,26 +516,11 @@ async def publish_testlog_file(params: PublishTestLogFileInput) -> PublishedFile
         )
         file_id = str(upload.id)
         published = await _refresh_signed_url(client, PublishedFile(file_id=file_id), logger)
-        global _last_published_file_id
-        previous = _last_published_file_id
-        if previous and previous != file_id:
-            try:
-                await client.files.delete_async(file_id=previous)
-            except Exception:
-                logger.warning(
-                    "publish_testlog_file: could not delete the superseded upload",
-                    superseded_file_id=previous,
-                )
-            else:
-                _published_registry.pop(previous, None)
-        _file_id_cache[params.blob_sha] = published
         _published_registry[file_id] = _now()
-        _last_published_file_id = file_id
         logger.info(
             "publish_testlog_file: uploaded",
             file_id=file_id,
             signed_url_minted=bool(published.signed_url),
-            blob_sha=params.blob_sha,
             size_bytes=len(content),
         )
         return published
@@ -600,10 +548,9 @@ async def purge_old_testlog_files(_: PurgeOldTestLogFilesInput) -> int:
     """Delete the worker-registered Files API uploads older than ``PURGE_MAX_AGE``; return the count.
 
     Only ids in the process-local registry are ever deleted — ``files.list`` is never used to
-    select deletions, so foreign files (even same-named ones) are untouched. Purged ids are also
-    dropped from the blob-sha cache and the superseded tracker, so a later read re-uploads instead
-    of returning a dead ``file_id``. A 404 on delete means the file is already gone (e.g. deleted
-    manually outside the worker): the entry is dropped and the cache reconciled. Best-effort:
+    select deletions, so foreign files (even same-named ones) are untouched. A 404 on delete
+    means the file is already gone (e.g. deleted manually outside the worker): the entry is
+    dropped from the registry. Best-effort:
     any other delete failure is logged (error class + HTTP status, never the key) and the entry
     stays registered for the next tick. A Mistral API call, so it stays out of
     ``GITHUB_API_RATE_LIMIT``.
@@ -632,7 +579,7 @@ async def purge_old_testlog_files(_: PurgeOldTestLogFilesInput) -> int:
                     status=getattr(error, "status_code", None),
                 )
                 continue
-        _forget_published_file(file_id)
+        _published_registry.pop(file_id, None)
         deleted += 1
         logger.info("purge_old_testlog_files: deleted", file_id=file_id)
     return deleted
@@ -715,7 +662,6 @@ async def read_testlog(_: ReadTestLogInput) -> SheetState:
     published = await publish_testlog_file(
         PublishTestLogFileInput(
             base64_content=content_b64,
-            blob_sha=blob_sha,
             file_name=os.path.basename(cfg["path"]),
         )
     )
@@ -877,7 +823,6 @@ async def verify_testlog(params: VerifyTestLogInput) -> VerifyResult:
     published = await publish_testlog_file(
         PublishTestLogFileInput(
             base64_content=body["content"],
-            blob_sha=str(body.get("sha") or ""),
             file_name=os.path.basename(cfg["path"]),
         )
     )

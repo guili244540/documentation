@@ -134,18 +134,15 @@ class FakeFilesAPI:
         fail: bool = False,
         fail_sign: bool = False,
         fail_delete: bool = False,
-        fail_retrieve: bool = False,
     ) -> None:
         self.uploads: list[dict] = []
         self.signed_urls: list[dict] = []
         self.deleted: list[str] = []
-        self.retrieved: list[str] = []
         self.existing: set[str] = set()
         self.gone: set[str] = set()
         self.fail = fail
         self.fail_sign = fail_sign
         self.fail_delete = fail_delete
-        self.fail_retrieve = fail_retrieve
 
     def delete_remotely(self, file_id: str) -> None:
         """Simulate a deletion outside the worker (e.g. manual); not recorded in ``deleted``."""
@@ -164,14 +161,6 @@ class FakeFilesAPI:
                 )
                 file_id = f"file-{len(api.uploads)}"
                 api.existing.add(file_id)
-                return SimpleNamespace(id=file_id)
-
-            async def retrieve_async(self, *, file_id):
-                if api.fail_retrieve:
-                    raise RuntimeError("retrieve unavailable")
-                api.retrieved.append(file_id)
-                if file_id in api.gone or file_id not in api.existing:
-                    raise FakeAPIError(404)
                 return SimpleNamespace(id=file_id)
 
             async def get_signed_url_async(self, *, file_id, expiry=None):
@@ -196,8 +185,6 @@ class FakeFilesAPI:
 
 def install_fake_files(monkeypatch: pytest.MonkeyPatch, fake: FakeFilesAPI) -> None:
     monkeypatch.setattr(update_github_log, "_files_client", lambda: fake.client())
-    monkeypatch.setattr(update_github_log, "_file_id_cache", {})
-    monkeypatch.setattr(update_github_log, "_last_published_file_id", None)
     monkeypatch.setattr(update_github_log, "_published_registry", {})
 
 
@@ -452,6 +439,6 @@ async def test_committed_output_carries_file_id(
         {"file_id": "file-1", "expiry": 1},
         {"file_id": "file-2", "expiry": 1},
     ]
-    assert files.deleted == ["file-1"]
+    assert files.deleted == []  # no eager deletion: the purge is the only cleanup
     # Both uploads are registered for the retention purge.
-    assert set(update_github_log._published_registry) == {"file-2"}  # file-1 was superseded
+    assert set(update_github_log._published_registry) == {"file-1", "file-2"}

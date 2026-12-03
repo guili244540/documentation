@@ -13,7 +13,6 @@ from test_update_github_log import FakeFilesAPI, install_fake_files
 from worker.workflows import update_github_log
 from worker.workflows.update_github_log import (
     PURGE_MAX_AGE,
-    PublishedFile,
     PublishTestLogFileInput,
     PurgeOldTestLogFilesInput,
     publish_testlog_file,
@@ -23,10 +22,9 @@ from worker.workflows.update_github_log import (
 CONTENT = b"fake-xlsx-bytes"
 
 
-def make_input(blob_sha: str = "blob-1") -> PublishTestLogFileInput:
+def make_input() -> PublishTestLogFileInput:
     return PublishTestLogFileInput(
         base64_content=base64.b64encode(CONTENT).decode("ascii"),
-        blob_sha=blob_sha,
         file_name="Response Repository Matrix.xlsx",
     )
 
@@ -71,7 +69,7 @@ async def test_purge_with_empty_registry_deletes_nothing(
     assert files.deleted == []
 
 
-async def test_purge_reconciles_the_cache_so_a_dead_file_id_is_reuploaded(
+async def test_purged_file_is_reuploaded_on_next_publish(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     files = FakeFilesAPI()
@@ -79,18 +77,16 @@ async def test_purge_reconciles_the_cache_so_a_dead_file_id_is_reuploaded(
     clock = Clock()
     monkeypatch.setattr(update_github_log, "_now", clock)
 
-    published = await publish_testlog_file(make_input("blob-1"))
+    published = await publish_testlog_file(make_input())
     assert published.file_id == "file-1"
     clock.now += PURGE_MAX_AGE.total_seconds() + 1
 
     assert await purge_old_testlog_files(PurgeOldTestLogFilesInput()) == 1
     assert files.deleted == ["file-1"]
     assert update_github_log._published_registry == {}
-    assert update_github_log._file_id_cache == {}
-    assert update_github_log._last_published_file_id is None
 
-    # A later read of the same blob re-uploads instead of returning the purged file-1.
-    again = await publish_testlog_file(make_input("blob-1"))
+    # A later read uploads a fresh copy instead of referencing the purged file-1.
+    again = await publish_testlog_file(make_input())
     assert again.file_id == "file-2"
     assert len(files.uploads) == 2
 
@@ -103,15 +99,11 @@ async def test_purge_treats_a_404_delete_as_already_gone(
     clock = Clock()
     monkeypatch.setattr(update_github_log, "_now", clock)
     update_github_log._published_registry["file-old"] = clock.now - PURGE_MAX_AGE.total_seconds() - 1
-    update_github_log._file_id_cache["blob-1"] = PublishedFile(
-        file_id="file-old", signed_url="https://files.test/signed/file-old?expiry=1"
-    )
     files.delete_remotely("file-old")  # deleted manually: the worker's delete will 404
 
     assert await purge_old_testlog_files(PurgeOldTestLogFilesInput()) == 1
     assert files.deleted == []  # nothing was actually deleted remotely
     assert update_github_log._published_registry == {}
-    assert update_github_log._file_id_cache == {}
 
 
 async def test_failed_delete_keeps_the_entry_for_the_next_tick(
