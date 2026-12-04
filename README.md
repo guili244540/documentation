@@ -25,6 +25,43 @@ A place to keep track and evaluate our chat for reuse.
 
 **Layout and tests.** Workflow definitions and activities live in `workflow/apps/worker/src/worker/workflows/`; tests run against a mocked GitHub API in `workflow/apps/worker/tests/` (`cd workflow && bash tools/uv.sh run --all-packages pytest apps/worker`). The worker image is built from `workflow/deploy/docker/Dockerfile.worker`; app wiring is in `workflow/mistral.json`.
 
+### Worker test suite
+
+28 tests, all passing (`28 passed`). "Workflow" tests run the full workflow in Temporal's time-skipping test environment; "activity" tests call the activity directly against a fake Files API; "entrypoint" tests exercise the worker process's signal handling.
+
+| # | Test | File | Level | Purpose | What it verifies |
+|---|------|------|-------|---------|------------------|
+| 1 | test_download_returns_current_workbook | test_download_testlog.py | workflow | Download workflow happy path | Returns file name, blob sha, next_test_id=2, existing ids; bytes reload as the untouched workbook; nothing written back |
+| 2 | test_download_writes_nothing | test_download_testlog.py | workflow | Download is read-only | No PUT payloads to GitHub |
+| 3 | test_download_output_carries_file_id | test_download_testlog.py | workflow | Download output includes published file | file_id/signed_url present, token never leaks into them, one upload with purpose=ocr, visibility=workspace |
+| 4 | test_download_output_has_empty_file_id_when_upload_fails | test_download_testlog.py | workflow | Graceful degradation when upload fails | file_id/signed_url empty but base64 inline artifact still returned |
+| 5 | test_sigterm_cancels_the_worker_so_its_teardown_runs | test_graceful_shutdown.py | entrypoint | SIGTERM triggers clean shutdown | Worker main() reaches run_worker and its teardown runs on SIGTERM |
+| 6 | test_upload_returns_file_id_and_signed_url | test_publish_testlog_file.py | activity | publish_testlog_file happy path | file_id + signed URL returned, token not leaked, upload params correct, file registered for purge |
+| 7 | test_every_call_uploads_a_fresh_copy | test_publish_testlog_file.py | activity | No upload caching | Two calls with same bytes produce file-1 and file-2, 2 uploads, no eager deletion, both registered |
+| 8 | test_signed_url_failure_keeps_the_file_id | test_publish_testlog_file.py | activity | Signed-URL failure is non-fatal | file_id kept, signed_url empty, still registered for purge |
+| 9 | test_upload_failure_returns_empty_and_registers_nothing | test_publish_testlog_file.py | activity | Upload failure path | Empty PublishedFile, registry untouched; later retry succeeds and registers |
+| 10 | test_files_client_prefers_the_files_api_key | test_publish_testlog_file.py | activity | Auth selection for Files API | FILES_API_KEY preferred; falls back to service-account token |
+| 11 | test_purge_deletes_only_registered_entries_older_than_5_min | test_purge_testlog_files.py | activity | Retention purge core rule | Only the registered stale id deleted; fresh entry kept |
+| 12 | test_purge_with_empty_registry_deletes_nothing | test_purge_testlog_files.py | activity | Post-restart safety | Empty registry deletes nothing; purge never guesses via files.list |
+| 13 | test_purged_file_is_reuploaded_on_next_publish | test_purge_testlog_files.py | activity | Purge-then-publish cycle | Stale file purged; next publish uploads a fresh copy instead of referencing the purged id |
+| 14 | test_purge_treats_a_404_delete_as_already_gone | test_purge_testlog_files.py | activity | Idempotent purge | 404 on delete counts as purged; entry removed from registry |
+| 15 | test_failed_delete_keeps_the_entry_for_the_next_tick | test_purge_testlog_files.py | activity | Retry on delete failure | Failed delete returns 0 and keeps the registry entry for the next tick |
+| 16 | test_a_second_stop_signal_does_not_cut_the_teardown_short[Ctrl+C, then dev] | test_repeated_stop_signals.py | entrypoint | Repeated SIGINT | Second stop signal doesn't interrupt drain |
+| 17 | test_a_second_stop_signal_does_not_cut_the_teardown_short[mistral apps dev, then dev] | test_repeated_stop_signals.py | entrypoint | SIGTERM then SIGINT | Teardown drain completes despite second signal |
+| 18 | test_a_second_stop_signal_does_not_cut_the_teardown_short[SIGINT, then SIGTERM] | test_repeated_stop_signals.py | entrypoint | SIGINT then SIGTERM | Teardown drain completes despite second signal |
+| 19 | test_dry_run_writes_nothing | test_update_github_log.py | workflow | dry_run mode | Computes test_id but commit_sha is None and no PUT payload |
+| 20 | test_appends_next_test_id_and_verifies | test_update_github_log.py | workflow | Append happy path | Next id assigned, row appended with canonicalised team and Yes/No vocabulary, dropdowns rebuilt, verified=True |
+| 21 | test_explicit_test_id_is_used | test_update_github_log.py | workflow | Caller-supplied test id | test_id 7 used as given |
+| 22 | test_duplicate_test_id_fails_the_run | test_update_github_log.py | workflow | Duplicate id rejected | "Test ID 1 already exists" error, nothing written |
+| 23 | test_quality_rating_is_validated | test_update_github_log.py | workflow | Input validation | quality=9 rejected, nothing written |
+| 24 | test_unknown_service_team_is_rejected | test_update_github_log.py | workflow | Team whitelist | Unknown team raises invalid_service_team, nothing written |
+| 25 | test_missing_headers_fail_the_read | test_update_github_log.py | workflow | Sheet structure check | Wrong headers raise unexpected_sheet_structure |
+| 26 | test_update_existing_test_id_fills_fields_in_place | test_update_github_log.py | workflow | Update-in-place mode | Existing row edited in place (row count unchanged), omitted fields preserved |
+| 27 | test_update_requires_existing_explicit_test_id | test_update_github_log.py | workflow | Update mode preconditions | Unknown id raises "not found"; missing id requires explicit test_id |
+| 28 | test_committed_output_carries_file_id | test_update_github_log.py | workflow | Output points at post-commit blob | file_id is file-2 (post-verify upload), 2 uploads total, no eager deletion, both registered for purge |
+
+Rows 16-18 are one test function parametrized over three signal pairs.
+
 **Getting the workbook out — the two supported approaches:**
 
 1. **Inline.** `download-testlog` returns the workbook as `base64_content` in the workflow result; the chat decodes it and publishes it as a downloadable artifact. This stays as-is.
