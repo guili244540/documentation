@@ -15,7 +15,7 @@ A place to keep track and evaluate our chat for reuse.
 
 - `update-github-log` — appends a new row to the `Test Log` sheet, or updates an existing `Test ID` row in place (`update_existing`); `dry_run` plans the change without committing. Run shape: `read_testlog` (GET the workbook) → dry-run gate → `commit_testlog` (edit with openpyxl, PUT using the blob sha as an optimistic lock) → `verify_testlog` (GET the file back and confirm the row landed).
 - `download-testlog` — read-only sibling that returns the file name, blob sha, size and the existing/next Test IDs plus the Files API `file_id` and `signed_url`, through the same `read_testlog` activity, so the chat can offer the workbook as a download via the signed URL.
-- `purge-testlog-files` — retention cron (runs every 5 min on a schedule created through the Workflows schedules API at deploy time, not via `@workflow.define`): deletes the worker's own Files API uploads older than 30 min, so a published workbook lives at most ~35 min. The registry of uploaded ids is process-local: after a worker restart it is empty, so uploads from before the restart are orphaned — the purge only ever deletes ids in its own registry, never other files, so those orphans live until manual deletion.
+- `purge-testlog-files` — retention cron (runs every 10 min on a schedule created through the Workflows schedules API at deploy time, not via `@workflow.define`): deletes the worker's own Files API uploads older than 30 min, so a published workbook lives at most ~40 min. The registry of uploaded ids is process-local: after a worker restart it is empty, so uploads from before the restart are orphaned — the purge only ever deletes ids in its own registry, never other files, so those orphans live until manual deletion.
 
 **Design rules.**
 
@@ -64,4 +64,46 @@ Rows 16-18 are one test function parametrized over three signal pairs.
 
 **Getting the workbook out — the supported approach:**
 
-**Mistral Files API.** The worker uploads the workbook to the Mistral Files API, and both `download-testlog` and `update-github-log` return the upload's `file_id` and a pre-signed `signed_url` (the workbook bytes are not returned inline). Download the `signed_url` in chat. The link effectively expires within ~35 min because the `purge-testlog-files` cron deletes uploads older than 30 min.
+**Mistral Files API.** The worker uploads the workbook to the Mistral Files API, and both `download-testlog` and `update-github-log` return the upload's `file_id` and a pre-signed `signed_url` (the workbook bytes are not returned inline). Download the `signed_url` in chat. The link effectively expires within ~40 min because the `purge-testlog-files` cron deletes uploads older than 30 min.
+
+## Deploying the worker on Mistral AI Studio
+
+The worker runs as a managed Workflows deployment named `update-github-log-worker`. The settings below are the ones configured in Mistral Studio (Build → Workflows → Deployments → `update-github-log-worker`); only secret *names* are recorded here, never their values.
+
+**Deployment settings**
+
+| Setting | Value |
+|---|---|
+| App | `update-github-log` (wired in `workflow/mistral.json`) |
+| Deployment | `update-github-log-worker` |
+| Repository | `guili244540/documentation` |
+| Branch | `filesCheck` (switch to `main` once merged) |
+| Build directory | `workflow` |
+| Dockerfile path | `deploy/docker/Dockerfile.worker` |
+| Replicas | 1 |
+
+**Environment variables (each bound to a workspace secret)**
+
+| Environment variable | Workspace secret |
+|---|---|
+| `GITHUB_TOKEN` | `githubtoken` |
+| `FILES_API_KEY` | `fileapikey` |
+| `GITHUB_LOG_OWNER` | `githubblogowner` |
+| `GITHUB_LOG_REPO` | `githublogrepo` |
+
+**Scheduled job**
+
+| Setting | Value |
+|---|---|
+| Workflow | `purge-testlog-files` |
+| Deployment | `update-github-log-worker` |
+| Schedule spec | every 10 minutes |
+| Status | Scheduled |
+
+**How to deploy**
+
+1. Create the four workspace secrets (`githubtoken`, `fileapikey`, `githubblogowner`, `githublogrepo`) in the Mistral workspace. Values live only in the workspace secrets — never in this repo, the code, or a conversation.
+2. In Mistral Studio, open Build → Workflows → Deployments and create (or edit) the `update-github-log-worker` deployment with the repository, branch, build directory, Dockerfile path and replica count from the table above.
+3. Bind the secrets as environment variables using the mapping table (`GITHUB_TOKEN=githubtoken`, and so on).
+4. Create the scheduled job: workflow `purge-testlog-files` on this deployment, schedule spec every 10 minutes. The worker registers no schedules itself (`worker/entrypoints/worker.py` delegates that to the deployment init step), so without this schedule the Files API uploads are never purged and published workbooks live until manual deletion.
+5. Deploy the branch. `purge-testlog-files` deletes the worker's own Files API uploads older than 30 min (`PURGE_MAX_AGE` in `update_github_log.py`), so a `signed_url` effectively dies within ~40 min (30 min retention + up to one 10-min tick).
