@@ -7,10 +7,8 @@ runs for real, nothing reaches the network, and no PUT ever happens.
 
 import asyncio
 import base64
-import io
 from datetime import timedelta
 
-import openpyxl
 import pytest
 
 from mistralai.workflows.testing import create_test_worker
@@ -25,7 +23,7 @@ from test_update_github_log import (
     make_workbook_b64,
 )
 from worker.workflows.download_testlog import DownloadTestLog
-from worker.workflows.update_github_log import EXPECTED_HEADERS, read_testlog
+from worker.workflows.update_github_log import read_testlog
 
 
 async def start_and_run(temporal_env, input: dict) -> dict:
@@ -50,7 +48,8 @@ async def test_download_returns_current_workbook(
     rows = [
         [1, "Accounting", "Old question", None, None, 4, "No error", "None", None, "Used as generated", "Yes", 2],
     ]
-    fake = FakeGitHub(make_workbook_b64(rows))
+    served_b64 = make_workbook_b64(rows)
+    fake = FakeGitHub(served_b64)
     install_fake_github(monkeypatch, fake)
 
     result = await start_and_run(temporal_env, {})
@@ -59,12 +58,8 @@ async def test_download_returns_current_workbook(
     assert result["blob_sha"] == "blob-1"
     assert result["next_test_id"] == 2
     assert result["existing_test_ids"] == [1]
-
-    # The returned bytes are the untouched workbook: it reloads with the log sheet.
-    workbook = openpyxl.load_workbook(io.BytesIO(base64.b64decode(result["base64_content"])))
-    ws = workbook["Test Log"]
-    assert [c.value for c in ws[4]][:12] == EXPECTED_HEADERS
-    assert result["size_bytes"] == len(base64.b64decode(result["base64_content"]))
+    assert result["size_bytes"] == len(base64.b64decode(served_b64))
+    assert "base64_content" not in result
     assert fake.put_payloads == []
 
 
@@ -112,4 +107,4 @@ async def test_download_output_has_empty_file_id_when_upload_fails(
 
     assert result["file_id"] == ""
     assert result["signed_url"] == ""
-    assert result["base64_content"]  # the inline artifact path still works
+    assert "base64_content" not in result  # no inline fallback: the Files API is the only download path

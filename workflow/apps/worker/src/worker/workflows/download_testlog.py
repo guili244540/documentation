@@ -1,21 +1,21 @@
-"""Return the current ``Response Repository Matrix.xlsx`` so a chat can offer it as a download.
+"""Return the current ``Response Repository Matrix.xlsx`` as a Files API download.
 
 Read-only sibling of ``update-github-log``: it GETs the workbook through the same
 ``read_testlog`` activity (same workspace credential, same rate limit, same structure
-checks) and returns the untouched file bytes as base64. Anyone who can execute the
-deployment therefore retrieves the workbook without a GitHub connection of their own,
-which keeps working when the repository is private: the token lives in the workspace
-secret ``githubtoken`` bound as ``GITHUB_TOKEN``, never in the conversation.
+checks) and returns the file name, blob sha, size and the existing/next Test IDs
+together with the upload's ``file_id`` and a short-lived ``signed_url``. The workbook
+bytes are not returned inline: anyone who can execute the deployment retrieves the
+workbook through the Mistral Files API, which keeps working when the repository is
+private — the token lives in the workspace secret ``githubtoken`` bound as
+``GITHUB_TOKEN``, never in the conversation.
 
-The chat agent that starts the execution decodes ``base64_content`` and publishes it
-as a downloadable artifact server-side; reusing ``read_testlog`` guarantees the
-returned bytes are a workbook the log updater would accept. The same read also
-publishes the workbook to the Mistral Files API and returns its ``file_id`` plus a
-short-lived ``signed_url``, so a caller with a workspace token can download it
-directly via ``/v1/files/{file_id}/content`` without the chat, and the chat can show
-the signed URL as a clickable link (it dies with the file: the purge cron deletes the
-upload after 30 min + the purge cron delay of a few min ). The file name comes from
-the activity too: deterministic workflow code must not read the environment.
+The chat agent that starts the execution shows the ``signed_url`` as a clickable link,
+and a caller with a workspace token can download the file directly via
+``/v1/files/{file_id}/content`` without the chat; reusing ``read_testlog`` guarantees
+the published file is a workbook the log updater would accept. The link dies with the
+file: the purge cron deletes the upload after 30 min + the purge cron delay of a few
+min. The file name comes from the activity too: deterministic workflow code must not
+read the environment.
 """
 
 from __future__ import annotations
@@ -34,7 +34,6 @@ class DownloadTestLogInput(BaseModel):
 
 class DownloadTestLogOutput(BaseModel):
     file_name: str
-    base64_content: str
     blob_sha: str
     size_bytes: int
     next_test_id: int
@@ -51,7 +50,6 @@ class DownloadTestLog:
         content = base64.b64decode(state.base64_content)
         return DownloadTestLogOutput(
             file_name=state.file_name,
-            base64_content=state.base64_content,
             blob_sha=state.blob_sha,
             size_bytes=len(content),
             next_test_id=state.next_test_id,

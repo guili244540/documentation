@@ -14,7 +14,7 @@ A place to keep track and evaluate our chat for reuse.
 **How it works.** `workflow/apps/worker` is a Python worker serving three workflows:
 
 - `update-github-log` — appends a new row to the `Test Log` sheet, or updates an existing `Test ID` row in place (`update_existing`); `dry_run` plans the change without committing. Run shape: `read_testlog` (GET the workbook) → dry-run gate → `commit_testlog` (edit with openpyxl, PUT using the blob sha as an optimistic lock) → `verify_testlog` (GET the file back and confirm the row landed).
-- `download-testlog` — read-only sibling that returns the current workbook as base64 plus file name, blob sha, size and the existing/next Test IDs, through the same `read_testlog` activity, so the chat can publish it as a downloadable artifact.
+- `download-testlog` — read-only sibling that returns the file name, blob sha, size and the existing/next Test IDs plus the Files API `file_id` and `signed_url`, through the same `read_testlog` activity, so the chat can offer the workbook as a download via the signed URL.
 - `purge-testlog-files` — retention cron (runs every 5 min on a schedule created through the Workflows schedules API at deploy time, not via `@workflow.define`): deletes the worker's own Files API uploads older than 30 min, so a published workbook lives at most ~35 min. The registry of uploaded ids is process-local: after a worker restart it is empty, so uploads from before the restart are orphaned — the purge only ever deletes ids in its own registry, never other files, so those orphans live until manual deletion.
 
 **Design rules.**
@@ -31,10 +31,10 @@ A place to keep track and evaluate our chat for reuse.
 
 | # | Test | File | Level | Purpose | What it verifies |
 |---|------|------|-------|---------|------------------|
-| 1 | test_download_returns_current_workbook | test_download_testlog.py | workflow | Download workflow happy path | Returns file name, blob sha, next_test_id=2, existing ids; bytes reload as the untouched workbook; nothing written back |
+| 1 | test_download_returns_current_workbook | test_download_testlog.py | workflow | Download workflow happy path | Returns file name, blob sha, next_test_id=2, existing ids, size; no base64_content in the result; nothing written back |
 | 2 | test_download_writes_nothing | test_download_testlog.py | workflow | Download is read-only | No PUT payloads to GitHub |
 | 3 | test_download_output_carries_file_id | test_download_testlog.py | workflow | Download output includes published file | file_id/signed_url present, token never leaks into them, one upload with purpose=ocr, visibility=workspace |
-| 4 | test_download_output_has_empty_file_id_when_upload_fails | test_download_testlog.py | workflow | Graceful degradation when upload fails | file_id/signed_url empty but base64 inline artifact still returned |
+| 4 | test_download_output_has_empty_file_id_when_upload_fails | test_download_testlog.py | workflow | Graceful degradation when upload fails | file_id/signed_url empty and no inline base64 fallback in the result |
 | 5 | test_sigterm_cancels_the_worker_so_its_teardown_runs | test_graceful_shutdown.py | entrypoint | SIGTERM triggers clean shutdown | Worker main() reaches run_worker and its teardown runs on SIGTERM |
 | 6 | test_upload_returns_file_id_and_signed_url | test_publish_testlog_file.py | activity | publish_testlog_file happy path | file_id + signed URL returned, token not leaked, upload params correct, file registered for purge |
 | 7 | test_every_call_uploads_a_fresh_copy | test_publish_testlog_file.py | activity | No upload caching | Two calls with same bytes produce file-1 and file-2, 2 uploads, no eager deletion, both registered |
@@ -62,7 +62,6 @@ A place to keep track and evaluate our chat for reuse.
 
 Rows 16-18 are one test function parametrized over three signal pairs.
 
-**Getting the workbook out — the two supported approaches:**
+**Getting the workbook out — the supported approach:**
 
-1. **Inline.** `download-testlog` returns the workbook as `base64_content` in the workflow result; the chat decodes it and publishes it as a downloadable artifact. This stays as-is.
-2. **Mistral Files API.** The worker also uploads the workbook to the Mistral Files API, and both `download-testlog` and `update-github-log` return the upload's `file_id` and a pre-signed `signed_url`. Download the `signed_url` in chat. The link effectively expires within ~35 min because the `purge-testlog-files` cron deletes uploads older than 30 min. If the upload fails the inline approach above still works.
+**Mistral Files API.** The worker uploads the workbook to the Mistral Files API, and both `download-testlog` and `update-github-log` return the upload's `file_id` and a pre-signed `signed_url` (the workbook bytes are not returned inline). Download the `signed_url` in chat. The link effectively expires within ~35 min because the `purge-testlog-files` cron deletes uploads older than 30 min.
