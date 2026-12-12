@@ -11,11 +11,12 @@ A place to keep track and evaluate our chat for reuse.
 
 **Goal.** Let a chat agent record each new prompt/answer test in `Response Repository Matrix.xlsx` in this repository — and hand out the current workbook as a download — without anyone needing GitHub access of their own. The credential lives in the workspace secret `githubtoken`, bound as `GITHUB_TOKEN` at deploy time, never in the conversation or the code.
 
-**How it works.** `workflow/apps/worker` is a Python worker serving three workflows:
+**How it works.** `workflow/apps/worker` is a Python worker serving four workflows:
 
 - `update-github-log` — appends a new row to the `Test Log` sheet, or updates an existing `Test ID` row in place (`update_existing`); `dry_run` plans the change without committing. Run shape: `read_testlog` (GET the workbook) → dry-run gate → `commit_testlog` (edit with openpyxl, PUT using the blob sha as an optimistic lock) → `verify_testlog` (GET the file back and confirm the row landed).
 - `download-testlog` — read-only sibling that returns the file name, blob sha, size and the existing/next Test IDs plus the Files API `file_id` and `signed_url`, through the same `read_testlog` activity, so the chat can offer the workbook as a download via the signed URL.
 - `purge-testlog-files` — retention cron (runs every 10 min on a schedule created through the Workflows schedules API at deploy time, not via `@workflow.define`): deletes the worker's own Files API uploads older than 30 min, so a published workbook lives at most ~40 min. The registry of uploaded ids is process-local: after a worker restart it is empty, so uploads from before the restart are orphaned — the purge only ever deletes ids in its own registry, never other files, so those orphans live until manual deletion.
+- `sync-testlog-to-r2` — standalone copy of the current workbook from GitHub to a Cloudflare R2 bucket, independent of `update-github-log` (start it on demand, or on a schedule). Run shape: `read_testlog` (GET the workbook) → `r2-upload-testlog` (boto3 `put_object` to the fixed object key — `R2_OBJECT_KEY`, default: the file name — overwritten every run, so the bucket always holds the last version). The R2 credentials are bound at deploy time as `R2_*` env vars from workspace secrets and read inside the activity only.
 
 **Design rules.**
 
@@ -27,7 +28,7 @@ A place to keep track and evaluate our chat for reuse.
 
 ### Worker test suite
 
-28 tests, all passing (`28 passed`). "Workflow" tests run the full workflow in Temporal's time-skipping test environment; "activity" tests call the activity directly against a fake Files API; "entrypoint" tests exercise the worker process's signal handling.
+37 tests, all passing (`37 passed`). "Workflow" tests run the full workflow in Temporal's time-skipping test environment; "activity" tests call the activity directly against a fake Files API; "entrypoint" tests exercise the worker process's signal handling.
 
 | # | Test | File | Level | Purpose | What it verifies |
 |---|------|------|-------|---------|------------------|
@@ -59,6 +60,15 @@ A place to keep track and evaluate our chat for reuse.
 | 26 | test_update_existing_test_id_fills_fields_in_place | test_update_github_log.py | workflow | Update-in-place mode | Existing row edited in place (row count unchanged), omitted fields preserved |
 | 27 | test_update_requires_existing_explicit_test_id | test_update_github_log.py | workflow | Update mode preconditions | Unknown id raises "not found"; missing id requires explicit test_id |
 | 28 | test_committed_output_carries_file_id | test_update_github_log.py | workflow | Output points at post-commit blob | file_id is file-2 (post-verify upload), 2 uploads total, no eager deletion, both registered for purge |
+| 29 | test_upload_puts_workbook_to_fixed_key | test_sync_testlog_to_r2.py | activity | r2_upload_testlog happy path | put_object called with bucket, file-name key, workbook bytes, xlsx content type; credentials never in the result |
+| 30 | test_custom_object_key_overrides_file_name | test_sync_testlog_to_r2.py | activity | R2_OBJECT_KEY override | Upload lands on the configured key instead of the file name |
+| 31 | test_missing_config_fails_non_retryable | test_sync_testlog_to_r2.py | activity | Missing R2 env vars | `r2_not_configured`, non-retryable, nothing uploaded |
+| 32 | test_non_https_endpoint_is_rejected | test_sync_testlog_to_r2.py | activity | Endpoint must be https | `r2_endpoint_url_not_https`, non-retryable |
+| 33 | test_client_error_4xx_is_non_retryable | test_sync_testlog_to_r2.py | activity | Permanent R2 client error | 403 → `r2_upload_failed:AccessDenied(403)`, non-retryable |
+| 34 | test_server_error_is_retryable | test_sync_testlog_to_r2.py | activity | Transient R2 server error | 503 → retryable so the activity retry policy applies |
+| 35 | test_network_error_is_retryable | test_sync_testlog_to_r2.py | activity | R2 unreachable | Network error → retryable |
+| 36 | test_sync_copies_served_workbook_to_r2 | test_sync_testlog_to_r2.py | workflow | Sync workflow happy path | Served workbook bytes uploaded to R2, blob sha/size/bucket/key returned, no PUT to GitHub, no credentials in the result |
+| 37 | test_sync_fails_when_r2_upload_fails | test_sync_testlog_to_r2.py | workflow | Sync workflow failure path | R2 403 fails the run with `r2_upload_failed`, GitHub untouched |
 
 Rows 16-18 are one test function parametrized over three signal pairs.
 
@@ -90,6 +100,10 @@ The worker runs as a managed Workflows deployment named `update-github-log-worke
 | `FILES_API_KEY` | `fileapikey` |
 | `GITHUB_LOG_OWNER` | `githubblogowner` |
 | `GITHUB_LOG_REPO` | `githublogrepo` |
+| `R2_ACCESS_KEY_ID` | `r2_access_key_id` |
+| `R2_SECRET_ACCESS_KEY` | `r2_secret_access_key` |
+| `R2_ENDPOINT_URL` | `r2_endpoint_url` |
+| `R2_BUCKET_NAME` | `r2_bucket_name_docs` |
 
 **Scheduled job**
 
@@ -102,7 +116,7 @@ The worker runs as a managed Workflows deployment named `update-github-log-worke
 
 **How to deploy**
 
-1. Create the four workspace secrets (`githubtoken`, `fileapikey`, `githubblogowner`, `githublogrepo`) in the Mistral workspace. Values live only in the workspace secrets — never in this repo, the code, or a conversation.
+1. Create the workspace secrets (`githubtoken`, `fileapikey`, `githubblogowner`, `githublogrepo`, plus `r2_access_key_id`, `r2_secret_access_key`, `r2_endpoint_url`, `r2_bucket_name_docs` for the R2 copy) in the Mistral workspace. Values live only in the workspace secrets — never in this repo, the code, or a conversation.
 2. In Mistral Studio, open Build → Workflows → Deployments and create (or edit) the `update-github-log-worker` deployment with the repository, branch, build directory, Dockerfile path and replica count from the table above.
 3. Bind the secrets as environment variables using the mapping table (`GITHUB_TOKEN=githubtoken`, and so on).
 4. Create the scheduled job: workflow `purge-testlog-files` on this deployment, schedule spec every 10 minutes. The worker registers no schedules itself (`worker/entrypoints/worker.py` delegates that to the deployment init step), so without this schedule the Files API uploads are never purged and published workbooks live until manual deletion.

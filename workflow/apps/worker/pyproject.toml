@@ -5,6 +5,7 @@ requires-python = ">=3.12,<3.15"
 dependencies = [
     "utils",
     "env",
+    "boto3>=1.35.0",
     "mistralai>=3.6.0",
     "mistralai-workflows[mistralai]>=3.17.1",
     "openpyxl>=3.1.5",
