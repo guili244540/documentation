@@ -189,7 +189,7 @@ async def test_sync_copies_served_workbook_to_r2(
     install_fake_files(monkeypatch, FakeFilesAPI())
     fake_r2 = FakeR2()
     install_fake_r2(monkeypatch, fake_r2)
-    monkeypatch.delenv("R2_DATA_TO_BACKUP", raising=False)
+    monkeypatch.delenv("R2_ADDITIONAL", raising=False)
 
     result = await start_and_run(temporal_env, {})
 
@@ -213,7 +213,7 @@ async def test_sync_fails_when_r2_upload_fails(
     install_fake_github(monkeypatch, fake_github)
     install_fake_files(monkeypatch, FakeFilesAPI())
     install_fake_r2(monkeypatch, FakeR2(error=client_error("AccessDenied", 403)))
-    monkeypatch.delenv("R2_DATA_TO_BACKUP", raising=False)
+    monkeypatch.delenv("R2_ADDITIONAL", raising=False)
 
     with pytest.raises(Exception) as exc_info:
         await start_and_run(temporal_env, {})
@@ -290,7 +290,7 @@ def install_fake_skills(monkeypatch: pytest.MonkeyPatch, fake: FakeSkillsAPI) ->
 
 async def test_no_backup_config_returns_empty(monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_r2(monkeypatch, FakeR2())
-    monkeypatch.delenv("R2_DATA_TO_BACKUP", raising=False)
+    monkeypatch.delenv("R2_ADDITIONAL", raising=False)
 
     result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput())
 
@@ -302,7 +302,7 @@ async def test_backs_up_configured_skills(monkeypatch: pytest.MonkeyPatch) -> No
     fake_r2 = FakeR2()
     install_fake_r2(monkeypatch, fake_r2)
     install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
-    monkeypatch.setenv("R2_DATA_TO_BACKUP", BACKUP_ENV)
+    monkeypatch.setenv("R2_ADDITIONAL", BACKUP_ENV)
 
     result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput())
 
@@ -315,7 +315,7 @@ async def test_backs_up_configured_skills(monkeypatch: pytest.MonkeyPatch) -> No
         "skill/sync-testlog-to-r2/assets/scripts/run.sh",
     }
     for put in puts.values():
-        assert put["Bucket"] == "docs"  # destbucket from R2_DATA_TO_BACKUP
+        assert put["Bucket"] == "docs"  # destbucket from R2_ADDITIONAL
     md = puts["skill/update-github-log.md"]
     assert md["ContentType"] == "text/markdown"
     body = md["Body"].decode("utf-8")
@@ -332,7 +332,7 @@ async def test_destbucket_falls_back_to_r2_bucket(monkeypatch: pytest.MonkeyPatc
     install_fake_r2(monkeypatch, fake_r2)
     install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
     monkeypatch.setenv(
-        "R2_DATA_TO_BACKUP",
+        "R2_ADDITIONAL",
         json.dumps({"skill": {"origin": "aiskill", "list": ["update-github-log"]}}),
     )
 
@@ -345,9 +345,9 @@ async def test_destbucket_falls_back_to_r2_bucket(monkeypatch: pytest.MonkeyPatc
 
 async def test_invalid_backup_json_is_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_r2(monkeypatch, FakeR2())
-    monkeypatch.setenv("R2_DATA_TO_BACKUP", "{skill:{origin:aiskill}}")
+    monkeypatch.setenv("R2_ADDITIONAL", "{skill:{origin:aiskill}}")
 
-    with pytest.raises(WorkflowError, match="r2_data_to_backup_not_json") as exc_info:
+    with pytest.raises(WorkflowError, match="r2_additional_not_json") as exc_info:
         await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput())
 
     assert exc_info.value.non_retryable is True
@@ -356,7 +356,7 @@ async def test_invalid_backup_json_is_non_retryable(monkeypatch: pytest.MonkeyPa
 async def test_unsupported_origin_is_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_r2(monkeypatch, FakeR2())
     monkeypatch.setenv(
-        "R2_DATA_TO_BACKUP",
+        "R2_ADDITIONAL",
         json.dumps({"skill": {"origin": "github", "list": ["update-github-log"]}}),
     )
 
@@ -369,7 +369,7 @@ async def test_unsupported_origin_is_non_retryable(monkeypatch: pytest.MonkeyPat
 async def test_invalid_skill_list_is_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_r2(monkeypatch, FakeR2())
     monkeypatch.setenv(
-        "R2_DATA_TO_BACKUP",
+        "R2_ADDITIONAL",
         json.dumps({"skill": {"origin": "aiskill", "list": "update-github-log"}}),
     )
 
@@ -384,7 +384,7 @@ async def test_unknown_skill_is_recorded_as_failed(monkeypatch: pytest.MonkeyPat
     install_fake_r2(monkeypatch, fake_r2)
     install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
     monkeypatch.setenv(
-        "R2_DATA_TO_BACKUP",
+        "R2_ADDITIONAL",
         json.dumps(
             {
                 "skill": {
@@ -407,7 +407,7 @@ async def test_unknown_skill_is_recorded_as_failed(monkeypatch: pytest.MonkeyPat
 async def test_skill_fetch_failure_is_recorded_not_raised(monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_r2(monkeypatch, FakeR2())
     install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS, fail={"sync-testlog-to-r2"}))
-    monkeypatch.setenv("R2_DATA_TO_BACKUP", BACKUP_ENV)
+    monkeypatch.setenv("R2_ADDITIONAL", BACKUP_ENV)
 
     result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput())
 
@@ -425,7 +425,7 @@ async def test_sync_result_includes_skills_backup(
     fake_r2 = FakeR2()
     install_fake_r2(monkeypatch, fake_r2)
     install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
-    monkeypatch.setenv("R2_DATA_TO_BACKUP", BACKUP_ENV)
+    monkeypatch.setenv("R2_ADDITIONAL", BACKUP_ENV)
 
     result = await start_and_run(temporal_env, {})
 

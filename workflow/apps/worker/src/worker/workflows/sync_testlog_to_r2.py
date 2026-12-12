@@ -22,7 +22,7 @@ Run shape (deterministic workflow, side effects in activities)::
     read_testlog        GET the workbook (bytes + blob sha + file name; also publishes
                         it to the Mistral Files API, like ``download-testlog``)
     r2_upload_testlog   put_object the bytes to the fixed key in the configured bucket
-    r2_backup_skills    when ``R2_DATA_TO_BACKUP`` names skills, back each up as
+    r2_backup_skills    when ``R2_ADDITIONAL`` names skills, back each up as
                         ``<destfolder>/<name>.md`` (SKILL.md form, restorable via
                         ``write_skill``) in ``destbucket`` — best-effort, secondary
                         to the workbook copy
@@ -182,7 +182,7 @@ class BackupSkillsResult(BaseModel):
 
 
 def _skills_backup_config(cfg: dict[str, str | None]) -> dict[str, object] | None:
-    """Parse the ``R2_DATA_TO_BACKUP`` env var into a skill-backup config.
+    """Parse the ``R2_ADDITIONAL`` env var into a skill-backup config.
 
     Expected shape: ``{"skill": {"origin": "aiskill", "list": [...], "destbucket": ...,
     "destfolder": ...}}``. Unset/empty, or no ``skill`` key, means no skill backup.
@@ -191,20 +191,20 @@ def _skills_backup_config(cfg: dict[str, str | None]) -> dict[str, object] | Non
     """
     import json
 
-    raw = os.environ.get("R2_DATA_TO_BACKUP", "").strip()
+    raw = os.environ.get("R2_ADDITIONAL", "").strip()
     if not raw:
         return None
     try:
         data = json.loads(raw)
     except ValueError:
-        raise workflows.WorkflowError("r2_data_to_backup_not_json", non_retryable=True) from None
+        raise workflows.WorkflowError("r2_additional_not_json", non_retryable=True) from None
     if not isinstance(data, dict):
-        raise workflows.WorkflowError("r2_data_to_backup_not_an_object", non_retryable=True)
+        raise workflows.WorkflowError("r2_additional_not_an_object", non_retryable=True)
     skill_cfg = data.get("skill")
     if skill_cfg is None:
         return None
     if not isinstance(skill_cfg, dict):
-        raise workflows.WorkflowError("r2_data_to_backup_not_an_object", non_retryable=True)
+        raise workflows.WorkflowError("r2_additional_not_an_object", non_retryable=True)
     origin = skill_cfg.get("origin")
     if origin != "aiskill":
         raise workflows.WorkflowError(
@@ -291,7 +291,7 @@ async def r2_backup_skills(params: BackupSkillsInput) -> BackupSkillsResult:
     """Back up the configured Vibe skills to R2 as SKILL.md files, plus any assets.
 
     Objects land at ``<destfolder>/<name>.md`` in ``destbucket`` (both from
-    ``R2_DATA_TO_BACKUP``), overwritten each run. Best-effort and secondary to the
+    ``R2_ADDITIONAL``), overwritten each run. Best-effort and secondary to the
     workbook copy: a missing or failing skill is recorded in ``failed`` and does not
     fail the run. A Mistral API + S3 call, so it stays out of ``GITHUB_API_RATE_LIMIT``.
     Credentials never appear in the result or the logs.
