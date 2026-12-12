@@ -16,7 +16,7 @@ A place to keep track and evaluate our chat for reuse.
 - `update-github-log` — appends a new row to the `Test Log` sheet, or updates an existing `Test ID` row in place (`update_existing`); `dry_run` plans the change without committing. Run shape: `read_testlog` (GET the workbook) → dry-run gate → `commit_testlog` (edit with openpyxl, PUT using the blob sha as an optimistic lock) → `verify_testlog` (GET the file back and confirm the row landed).
 - `download-testlog` — read-only sibling that returns the file name, blob sha, size and the existing/next Test IDs plus the Files API `file_id` and `signed_url`, through the same `read_testlog` activity, so the chat can offer the workbook as a download via the signed URL.
 - `purge-testlog-files` — retention cron (runs every 10 min on a schedule created through the Workflows schedules API at deploy time, not via `@workflow.define`): deletes the worker's own Files API uploads older than 30 min, so a published workbook lives at most ~40 min. The registry of uploaded ids is process-local: after a worker restart it is empty, so uploads from before the restart are orphaned — the purge only ever deletes ids in its own registry, never other files, so those orphans live until manual deletion.
-- `sync-testlog-to-r2` — standalone copy of the current workbook from GitHub to a Cloudflare R2 bucket, independent of `update-github-log` (start it on demand, or on a schedule). Run shape: `read_testlog` (GET the workbook) → `r2-upload-testlog` (boto3 `put_object` to the fixed object key — `R2_OBJECT_KEY`, default: the file name — overwritten every run, so the bucket always holds the last version) → `r2-backup-skills` (optional: backs up the Vibe skills named in the `R2_ADDITIONAL` env var, e.g. `{"skill": {"origin": "aiskill", "list": ["update-github-log"], "destbucket": "docs", "destfolder": "skill"}}`, each as `<destfolder>/<name>.md` in SKILL.md form — restorable via `write_skill` — plus assets; best-effort, reported via `skills_backed_up`/`skills_failed`). The R2 credentials are bound at deploy time as `R2_*` env vars from workspace secrets and read inside the activity only; skills are fetched with the same workspace API key as the Files API (`FILES_API_KEY`).
+- `sync-testlog-to-r2` — standalone copy of the current workbook from GitHub to a Cloudflare R2 bucket, independent of `update-github-log` (start it on demand, or on a schedule). Run shape: `read_testlog` (GET the workbook) → `r2-upload-testlog` (boto3 `put_object` to the fixed object key — `R2_OBJECT_KEY`, default: the file name — overwritten every run, so the bucket always holds the last version) → `r2-backup-skills` (optional: backs up the Vibe skills named in the `R2_ADDITIONAL` env var, e.g. `{"skill": {"origin": "aiskill", "list": ["update-github-log"], "destbucket": "docs", "destfolder": "skill"}}`, each as `<destfolder>/<name>.md` in SKILL.md form — restorable via `write_skill` — plus assets; best-effort, reported via `skills_backed_up`/`skills_failed` with reasons `not_found`, `no_definition` or the error class). The R2 credentials are bound at deploy time as `R2_*` env vars from workspace secrets and read inside the activity only; skills are fetched with the same workspace API key as the Files API (`FILES_API_KEY`).
 
 **Design rules.**
 
@@ -28,7 +28,7 @@ A place to keep track and evaluate our chat for reuse.
 
 ### Worker test suite
 
-46 tests, all passing (`46 passed`). "Workflow" tests run the full workflow in Temporal's time-skipping test environment; "activity" tests call the activity directly against a fake Files API; "entrypoint" tests exercise the worker process's signal handling.
+47 tests, all passing (`47 passed`). "Workflow" tests run the full workflow in Temporal's time-skipping test environment; "activity" tests call the activity directly against a fake Files API; "entrypoint" tests exercise the worker process's signal handling.
 
 | # | Test | File | Level | Purpose | What it verifies |
 |---|------|------|-------|---------|------------------|
@@ -78,6 +78,7 @@ A place to keep track and evaluate our chat for reuse.
 | 44 | test_unknown_skill_is_recorded_as_failed | test_sync_testlog_to_r2.py | activity | Skill not found | Recorded as `<name>:not_found` in `skills_failed`, other skills still backed up |
 | 45 | test_skill_fetch_failure_is_recorded_not_raised | test_sync_testlog_to_r2.py | activity | Skills API error | Recorded in `skills_failed`, run succeeds (best-effort) |
 | 46 | test_sync_result_includes_skills_backup | test_sync_testlog_to_r2.py | workflow | Sync workflow with backup config | Result carries `skills_backed_up`/`skills_failed`; workbook and skill objects both in R2 |
+| 47 | test_skill_without_definition_is_recorded_not_crashing | test_sync_testlog_to_r2.py | activity | Skill returned without `definition` | Recorded as `<name>:no_definition` in `skills_failed`, no `AttributeError`, nothing uploaded |
 
 Rows 16-18 are one test function parametrized over three signal pairs.
 

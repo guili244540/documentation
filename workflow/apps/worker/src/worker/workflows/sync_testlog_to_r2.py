@@ -236,26 +236,40 @@ def _skills_client() -> object:
 
 
 async def _fetch_skill(client: object, name: str) -> object | None:
-    """Resolve a skill by name (latest version) via the skills API; ``None`` when absent."""
+    """Resolve a skill by name and fetch its full definition (latest version).
+
+    The list endpoint only projects ``definition.description``; body and assets are read
+    one skill at a time with GetSkill at a concrete version, so the version is taken from
+    the list entry (``latest_version``, falling back to its own ``version``). Returns
+    ``None`` when the skill is absent.
+    """
     page_token = None
     while True:
         response = await client.beta.skills.list_async(page_size=100, page_token=page_token)
         for skill in response.data or []:
             if skill.name == name:
-                return await client.beta.skills.get_async(skill_id=skill.id)
+                version = getattr(skill, "latest_version", None) or skill.version
+                return await client.beta.skills.get_async(skill_id=skill.id, version=version)
         page_token = response.next_page_token
         if not page_token:
             return None
 
 
 def _skill_to_markdown(skill: object) -> str:
-    """Serialise a skill as SKILL.md (frontmatter + body) — the form ``write_skill`` accepts."""
+    """Serialise a skill as SKILL.md (frontmatter + body) — the form ``write_skill`` accepts.
+
+    Tolerates a missing definition (the SDK models it as optional): the caller guards
+    against it, and every field access here is defensive so a partial response can never
+    raise ``AttributeError``.
+    """
     import json
 
-    definition = skill.definition
+    definition = getattr(skill, "definition", None)
+    description = getattr(definition, "description", None) if definition else None
+    body = getattr(definition, "body", None) if definition else None
     lines = ["---", f"name: {skill.name}"]
-    if definition.description:
-        lines.append(f"description: {json.dumps(definition.description)}")
+    if description:
+        lines.append(f"description: {json.dumps(description)}")
     lines.append(f"version: {skill.version}")
     if skill.sharing_scope:
         lines.append(f"sharing: {skill.sharing_scope}")
@@ -264,7 +278,7 @@ def _skill_to_markdown(skill: object) -> str:
         lines.extend(f"- {alias}" for alias in skill.aliases)
     if skill.notes:
         lines.append(f"notes: {json.dumps(skill.notes)}")
-    lines.extend(["---", "", definition.body or "", ""])
+    lines.extend(["---", "", body or "", ""])
     return "\n".join(lines)
 
 
@@ -313,6 +327,10 @@ async def r2_backup_skills(params: BackupSkillsInput) -> BackupSkillsResult:
             if skill is None:
                 failed.append(f"{name}:not_found")
                 logger.warning("r2_backup_skills: skill not found", skill=name)
+                continue
+            if getattr(skill, "definition", None) is None:
+                failed.append(f"{name}:no_definition")
+                logger.warning("r2_backup_skills: skill returned without a definition", skill=name)
                 continue
             key = f"{folder}/{name}.md"
             r2.put_object(

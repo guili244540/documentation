@@ -254,7 +254,15 @@ class FakeSkillsAPI:
 
         class _Skills:
             async def list_async(self, *, page_size=None, page_token=None, **kwargs):
-                entries = [SimpleNamespace(id=f"id-{name}", name=name) for name in api.skills]
+                entries = [
+                    SimpleNamespace(
+                        id=f"id-{name}",
+                        name=name,
+                        version=spec.get("version", 1),
+                        latest_version=spec.get("version", 1),
+                    )
+                    for name, spec in api.skills.items()
+                ]
                 return SimpleNamespace(data=entries, next_page_token=None)
 
             async def get_async(self, *, skill_id, version=None, **kwargs):
@@ -262,14 +270,16 @@ class FakeSkillsAPI:
                 if name in api.fail:
                     raise RuntimeError("skills api unavailable")
                 spec = api.skills[name]
-                definition = SimpleNamespace(
-                    description=spec.get("description", f"Skill {name}"),
-                    body=spec.get("body", f"# Skill: {name}\n"),
-                    assets={
-                        path: SimpleNamespace(text_content=text)
-                        for path, text in spec.get("assets", {}).items()
-                    },
-                )
+                definition = None
+                if not spec.get("no_definition"):
+                    definition = SimpleNamespace(
+                        description=spec.get("description", f"Skill {name}"),
+                        body=spec.get("body", f"# Skill: {name}\n"),
+                        assets={
+                            path: SimpleNamespace(text_content=text)
+                            for path, text in spec.get("assets", {}).items()
+                        },
+                    )
                 return SimpleNamespace(
                     id=skill_id,
                     name=name,
@@ -413,6 +423,27 @@ async def test_skill_fetch_failure_is_recorded_not_raised(monkeypatch: pytest.Mo
 
     assert result.backed_up == ["update-github-log"]
     assert result.failed == ["sync-testlog-to-r2:RuntimeError"]
+
+
+async def test_skill_without_definition_is_recorded_not_crashing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_r2 = FakeR2()
+    install_fake_r2(monkeypatch, fake_r2)
+    install_fake_skills(
+        monkeypatch,
+        FakeSkillsAPI({"update-github-log": {"no_definition": True, "version": 38}}),
+    )
+    monkeypatch.setenv(
+        "R2_ADDITIONAL",
+        json.dumps({"skill": {"origin": "aiskill", "list": ["update-github-log"]}}),
+    )
+
+    result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput())
+
+    assert result.backed_up == []
+    assert result.failed == ["update-github-log:no_definition"]  # no AttributeError
+    assert fake_r2.put_objects == []
 
 
 async def test_sync_result_includes_skills_backup(
