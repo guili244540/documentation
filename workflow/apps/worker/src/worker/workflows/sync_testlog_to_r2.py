@@ -238,21 +238,21 @@ def _skills_client() -> object:
 async def _fetch_skill(client: object, name: str) -> object | None:
     """Resolve a skill by name and fetch its full definition (latest version).
 
-    The list endpoint only projects ``definition.description``; body and assets are read
-    one skill at a time with GetSkill at a concrete version, so the version is taken from
-    the list entry (``latest_version``, falling back to its own ``version``). Returns
-    ``None`` when the skill is absent.
+    ``list_async`` returns a pagination wrapper (``SkillsListResponse``): the current page
+    is ``wrapper.result`` (with ``data``/``next_page_token``) and ``await wrapper.next()``
+    yields the next wrapper or ``None``. The list endpoint only projects
+    ``definition.description``; body and assets are read one skill at a time with GetSkill
+    at a concrete version, so the version is taken from the list entry (``latest_version``,
+    falling back to its own ``version``). Returns ``None`` when the skill is absent.
     """
-    page_token = None
-    while True:
-        response = await client.beta.skills.list_async(page_size=100, page_token=page_token)
-        for skill in response.data or []:
+    page = await client.beta.skills.list_async(page_size=100)
+    while page is not None:
+        for skill in page.result.data or []:
             if skill.name == name:
                 version = getattr(skill, "latest_version", None) or skill.version
                 return await client.beta.skills.get_async(skill_id=skill.id, version=version)
-        page_token = response.next_page_token
-        if not page_token:
-            return None
+        page = await page.next()
+    return None
 
 
 def _skill_to_markdown(skill: object) -> str:

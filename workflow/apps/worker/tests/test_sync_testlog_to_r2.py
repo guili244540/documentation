@@ -254,6 +254,7 @@ class FakeSkillsAPI:
 
         class _Skills:
             async def list_async(self, *, page_size=None, page_token=None, **kwargs):
+                # Mimic the SDK's pagination wrapper: SkillsListResponse(result=<page>, next=<callable>)
                 entries = [
                     SimpleNamespace(
                         id=f"id-{name}",
@@ -263,7 +264,12 @@ class FakeSkillsAPI:
                     )
                     for name, spec in api.skills.items()
                 ]
-                return SimpleNamespace(data=entries, next_page_token=None)
+                page = SimpleNamespace(data=entries, next_page_token=None)
+
+                async def _next():
+                    return None
+
+                return SimpleNamespace(result=page, next=_next)
 
             async def get_async(self, *, skill_id, version=None, **kwargs):
                 name = skill_id.removeprefix("id-")
