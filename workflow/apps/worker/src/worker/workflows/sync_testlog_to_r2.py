@@ -12,18 +12,24 @@ workspace secrets as ``R2_ACCESS_KEY_ID``, ``R2_SECRET_ACCESS_KEY``, ``R2_ENDPOI
 and ``R2_BUCKET_NAME``, and every R2 call happens inside an activity, so the credentials
 never cross the workflow boundary and never appear in logs or results. R2 is
 S3-compatible, so the upload is a plain ``put_object`` with boto3 (region ``auto``, SigV4,
-path-style addressing). The object key is fixed (``R2_OBJECT_KEY``, default: the file
-name) and overwritten on every run. A failed upload fails the run — the transfer is this
+path-style addressing). Every run writes under its own timestamped prefix
+``bkYYYYMMDDHHMISS`` (UTC): the workbook lands at ``bk<ts>/<file name>`` and the skills at
+``bk<ts>/<destfolder>/<name>.md``, so each run keeps its own backup folder instead of
+overwriting the previous one. An explicit ``R2_OBJECT_KEY`` is still used verbatim (no
+prefix) as an escape hatch. A failed upload fails the run — the transfer is this
 workflow's only purpose — after the activity retry policy has had its attempts; missing
 configuration is non-retryable.
 
 Run shape (deterministic workflow, side effects in activities)::
 
+    r2_backup_prefix    mint the run's ``bkYYYYMMDDHHMISS`` prefix (UTC clock read, inside
+                        an activity so the workflow stays deterministic)
     read_testlog        GET the workbook (bytes + blob sha + file name; also publishes
                         it to the Mistral Files API, like ``download-testlog``)
-    r2_upload_testlog   put_object the bytes to the fixed key in the configured bucket
+    r2_upload_testlog   put_object the bytes to ``bk<ts>/<file name>`` in the configured
+                        bucket (``R2_OBJECT_KEY``, when set, is used verbatim)
     r2_backup_skills    when ``R2_ADDITIONAL`` names skills, back each up as
-                        ``<destfolder>/<name>.md`` (SKILL.md form, restorable via
+                        ``bk<ts>/<destfolder>/<name>.md`` (SKILL.md form, restorable via
                         ``write_skill``) in ``destbucket`` — best-effort, secondary
                         to the workbook copy
 """
@@ -51,6 +57,7 @@ class R2UploadInput(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
     base64_content: str
     file_name: str
+    backup_prefix: str
 
 
 class R2UploadResult(BaseModel):
@@ -65,6 +72,7 @@ class SyncTestLogToR2Output(BaseModel):
     size_bytes: int
     r2_bucket: str
     r2_key: str
+    r2_backup_prefix: str
     skills_backed_up: list[str] = []
     skills_failed: list[str] = []
 
@@ -123,6 +131,35 @@ def _r2_error_detail(error: BaseException) -> tuple[str, bool]:
     return type(error).__name__, True
 
 
+def _backup_prefix_now() -> str:
+    """The run's backup prefix ``bkYYYYMMDDHHMISS`` (UTC). Tests monkeypatch this seam."""
+    from datetime import UTC, datetime
+
+    return "bk" + datetime.now(UTC).strftime("%Y%m%d%H%M%S")
+
+
+class BackupPrefixInput(BaseModel):
+    """``r2-backup-prefix`` takes no business input."""
+
+
+class BackupPrefixResult(BaseModel):
+    prefix: str
+
+
+@workflows.activity(
+    name="r2-backup-prefix",
+    start_to_close_timeout=timedelta(seconds=10),
+)
+async def r2_backup_prefix(params: BackupPrefixInput) -> BackupPrefixResult:
+    """Mint the run's ``bkYYYYMMDDHHMISS`` backup prefix (UTC).
+
+    A clock read, so it lives in an activity and the workflow stays deterministic: the
+    workflow calls this once per run and passes the prefix to the upload and backup
+    activities, so every object of the run lands in the same backup folder.
+    """
+    return BackupPrefixResult(prefix=_backup_prefix_now())
+
+
 @workflows.activity(
     name="r2-upload-testlog",
     start_to_close_timeout=timedelta(seconds=60),
@@ -130,10 +167,11 @@ def _r2_error_detail(error: BaseException) -> tuple[str, bool]:
     retry_policy_backoff_coefficient=2.0,
 )
 async def r2_upload_testlog(params: R2UploadInput) -> R2UploadResult:
-    """Upload the workbook bytes to the fixed object key in the configured R2 bucket.
+    """Upload the workbook bytes to the run's timestamped key in the configured R2 bucket.
 
-    The key defaults to the file name and is overwritten on every run, so the bucket always
-    holds the last version. An S3/R2 call, so it stays out of ``GITHUB_API_RATE_LIMIT``.
+    The key defaults to ``<backup_prefix>/<file name>`` (``bkYYYYMMDDHHMISS``), so every run
+    keeps its own backup folder; an explicit ``R2_OBJECT_KEY`` is used verbatim instead.
+    An S3/R2 call, so it stays out of ``GITHUB_API_RATE_LIMIT``.
     Configuration errors are non-retryable; 4xx responses are non-retryable, 429/5xx and
     network errors are retried by the activity retry policy. The credentials never appear
     in the result or the logs.
@@ -145,7 +183,7 @@ async def r2_upload_testlog(params: R2UploadInput) -> R2UploadResult:
     logger = structlog.get_logger("workflows.r2_upload_testlog")
     cfg = _r2_config()
     bucket = cfg["bucket"]
-    key = cfg["object_key"] or params.file_name
+    key = cfg["object_key"] or f"{params.backup_prefix}/{params.file_name}"
     try:
         client = _r2_client(cfg)
         body = base64.b64decode(params.base64_content)
@@ -173,7 +211,9 @@ async def r2_upload_testlog(params: R2UploadInput) -> R2UploadResult:
 
 
 class BackupSkillsInput(BaseModel):
-    """``r2-backup-skills`` takes no business input; its configuration is worker env."""
+    """``r2-backup-skills`` takes the run's backup prefix; its configuration is worker env."""
+
+    backup_prefix: str
 
 
 class BackupSkillsResult(BaseModel):
@@ -302,11 +342,12 @@ def _skill_assets(skill: object) -> dict[str, str]:
 async def r2_backup_skills(params: BackupSkillsInput) -> BackupSkillsResult:
     """Back up the configured Vibe skills to R2 as SKILL.md files, plus any assets.
 
-    Objects land at ``<destfolder>/<name>.md`` in ``destbucket`` (both from
-    ``R2_ADDITIONAL``), overwritten each run. Best-effort and secondary to the
-    workbook copy: a missing or failing skill is recorded in ``failed`` and does not
-    fail the run. A Mistral API + S3 call, so it stays out of ``GITHUB_API_RATE_LIMIT``.
-    Credentials never appear in the result or the logs.
+    Objects land at ``<backup_prefix>/<destfolder>/<name>.md`` in ``destbucket`` — each run
+    in its own ``bkYYYYMMDDHHMISS`` folder (``destbucket``/``destfolder`` from
+    ``R2_ADDITIONAL``). Best-effort and secondary to the workbook copy: a missing or
+    failing skill is recorded in ``failed`` and does not fail the run. A Mistral API + S3
+    call, so it stays out of ``GITHUB_API_RATE_LIMIT``. Credentials never appear in the
+    result or the logs.
     """
     import structlog
 
@@ -332,7 +373,7 @@ async def r2_backup_skills(params: BackupSkillsInput) -> BackupSkillsResult:
                 failed.append(f"{name}:no_definition")
                 logger.warning("r2_backup_skills: skill returned without a definition", skill=name)
                 continue
-            key = f"{folder}/{name}.md"
+            key = f"{params.backup_prefix}/{folder}/{name}.md"
             r2.put_object(
                 Bucket=bucket,
                 Key=key,
@@ -342,7 +383,7 @@ async def r2_backup_skills(params: BackupSkillsInput) -> BackupSkillsResult:
             for path, text in _skill_assets(skill).items():
                 r2.put_object(
                     Bucket=bucket,
-                    Key=f"{folder}/{name}/assets/{path}",
+                    Key=f"{params.backup_prefix}/{folder}/{name}/assets/{path}",
                     Body=text.encode("utf-8"),
                     ContentType="text/plain",
                 )
@@ -369,20 +410,23 @@ class SyncTestLogToR2:
     async def run(self, data: SyncTestLogToR2Input) -> SyncTestLogToR2Output:
         import base64
 
+        prefix = await r2_backup_prefix(BackupPrefixInput())
         state = await read_testlog(ReadTestLogInput())
         upload = await r2_upload_testlog(
             R2UploadInput(
                 base64_content=state.base64_content,
                 file_name=state.file_name,
+                backup_prefix=prefix.prefix,
             )
         )
-        backup = await r2_backup_skills(BackupSkillsInput())
+        backup = await r2_backup_skills(BackupSkillsInput(backup_prefix=prefix.prefix))
         return SyncTestLogToR2Output(
             file_name=state.file_name,
             blob_sha=state.blob_sha,
             size_bytes=len(base64.b64decode(state.base64_content)),
             r2_bucket=upload.bucket,
             r2_key=upload.key,
+            r2_backup_prefix=prefix.prefix,
             skills_backed_up=backup.backed_up,
             skills_failed=backup.failed,
         )

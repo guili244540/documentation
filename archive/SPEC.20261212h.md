@@ -1,6 +1,6 @@
 # SPEC — Timestamped backup folders (bkYYYYMMDDHHMISS) for sync-testlog-to-r2
 
-- **Status:** draft, pending owner review
+- **Status:** done, 2026-12-12 (implemented; decision D2 = option A: explicit `R2_OBJECT_KEY` verbatim, no prefix)
 - **Branch:** `filesR2`
 - **Scope:** `workflow/apps/worker/src/worker/workflows/sync_testlog_to_r2.py`,
   `workflow/apps/worker/tests/test_sync_testlog_to_r2.py`, `README.md`
