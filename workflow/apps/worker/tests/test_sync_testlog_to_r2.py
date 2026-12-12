@@ -285,7 +285,7 @@ class FakeSkillsAPI:
 
 def install_fake_skills(monkeypatch: pytest.MonkeyPatch, fake: FakeSkillsAPI) -> None:
     monkeypatch.setattr(sync_testlog_to_r2, "_skills_client", lambda: fake.client())
-    monkeypatch.setenv("SKILLS_API_KEY", "skills-key")
+    monkeypatch.setenv("FILES_API_KEY", "files-key")
 
 
 async def test_no_backup_config_returns_empty(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -324,7 +324,7 @@ async def test_backs_up_configured_skills(monkeypatch: pytest.MonkeyPatch) -> No
     assert "# Skill: update-github-log" in body
     asset = puts["skill/sync-testlog-to-r2/assets/scripts/run.sh"]
     assert asset["Body"].decode("utf-8") == "#!/bin/sh\necho hi\n"
-    assert "skills-key" not in str(result)
+    assert "files-key" not in str(result)
 
 
 async def test_destbucket_falls_back_to_r2_bucket(monkeypatch: pytest.MonkeyPatch) -> None:

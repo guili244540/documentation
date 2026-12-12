@@ -223,15 +223,13 @@ def _skills_backup_config(cfg: dict[str, str | None]) -> dict[str, object] | Non
 def _skills_client() -> object:
     """The Mistral client for the skills API. Tests monkeypatch this seam.
 
-    Prefers ``SKILLS_API_KEY`` (a workspace API key with skills read access), then
-    ``FILES_API_KEY``; falls back to the app's own credential. The worker's
-    service-account token is scoped to the Workflows control plane.
+    Uses ``FILES_API_KEY`` — the same workspace API key as the Files API calls — and
+    falls back to the app's own credential. The worker's service-account token is
+    scoped to the Workflows control plane.
     """
     from utils.mistral import mistral_client, mistral_client_with_api_key
 
-    api_key = os.environ.get("SKILLS_API_KEY", "").strip() or os.environ.get(
-        "FILES_API_KEY", ""
-    ).strip()
+    api_key = os.environ.get("FILES_API_KEY", "").strip()
     if api_key:
         return mistral_client_with_api_key(api_key)
     return mistral_client()
