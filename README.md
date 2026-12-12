@@ -16,7 +16,7 @@ A place to keep track and evaluate our chat for reuse.
 - `update-github-log` — appends a new row to the `Test Log` sheet, or updates an existing `Test ID` row in place (`update_existing`); `dry_run` plans the change without committing. Run shape: `read_testlog` (GET the workbook) → dry-run gate → `commit_testlog` (edit with openpyxl, PUT using the blob sha as an optimistic lock) → `verify_testlog` (GET the file back and confirm the row landed).
 - `download-testlog` — read-only sibling that returns the file name, blob sha, size and the existing/next Test IDs plus the Files API `file_id` and `signed_url`, through the same `read_testlog` activity, so the chat can offer the workbook as a download via the signed URL.
 - `purge-testlog-files` — retention cron (runs every 10 min on a schedule created through the Workflows schedules API at deploy time, not via `@workflow.define`): deletes the worker's own Files API uploads older than 30 min, so a published workbook lives at most ~40 min. The registry of uploaded ids is process-local: after a worker restart it is empty, so uploads from before the restart are orphaned — the purge only ever deletes ids in its own registry, never other files, so those orphans live until manual deletion.
-- `sync-testlog-to-r2` — standalone copy of the current workbook from GitHub to a Cloudflare R2 bucket, independent of `update-github-log` (start it on demand, or on a schedule). Run shape: `read_testlog` (GET the workbook) → `r2-upload-testlog` (boto3 `put_object` to the fixed object key — `R2_OBJECT_KEY`, default: the file name — overwritten every run, so the bucket always holds the last version). The R2 credentials are bound at deploy time as `R2_*` env vars from workspace secrets and read inside the activity only.
+- `sync-testlog-to-r2` — standalone copy of the current workbook from GitHub to a Cloudflare R2 bucket, independent of `update-github-log` (start it on demand, or on a schedule). Run shape: `read_testlog` (GET the workbook) → `r2-upload-testlog` (boto3 `put_object` to the fixed object key — `R2_OBJECT_KEY`, default: the file name — overwritten every run, so the bucket always holds the last version) → `r2-backup-skills` (optional: backs up the Vibe skills named in the `R2_DATA_TO_BACKUP` env var, e.g. `{"skill": {"origin": "aiskill", "list": ["update-github-log"], "destbucket": "docs", "destfolder": "skill"}}`, each as `<destfolder>/<name>.md` in SKILL.md form — restorable via `write_skill` — plus assets; best-effort, reported via `skills_backed_up`/`skills_failed`). The R2 credentials are bound at deploy time as `R2_*` env vars from workspace secrets and read inside the activity only; skills are fetched with a workspace API key (`SKILLS_API_KEY`, falling back to `FILES_API_KEY`).
 
 **Design rules.**
 
@@ -28,7 +28,7 @@ A place to keep track and evaluate our chat for reuse.
 
 ### Worker test suite
 
-37 tests, all passing (`37 passed`). "Workflow" tests run the full workflow in Temporal's time-skipping test environment; "activity" tests call the activity directly against a fake Files API; "entrypoint" tests exercise the worker process's signal handling.
+46 tests, all passing (`46 passed`). "Workflow" tests run the full workflow in Temporal's time-skipping test environment; "activity" tests call the activity directly against a fake Files API; "entrypoint" tests exercise the worker process's signal handling.
 
 | # | Test | File | Level | Purpose | What it verifies |
 |---|------|------|-------|---------|------------------|
@@ -69,6 +69,15 @@ A place to keep track and evaluate our chat for reuse.
 | 35 | test_network_error_is_retryable | test_sync_testlog_to_r2.py | activity | R2 unreachable | Network error → retryable |
 | 36 | test_sync_copies_served_workbook_to_r2 | test_sync_testlog_to_r2.py | workflow | Sync workflow happy path | Served workbook bytes uploaded to R2, blob sha/size/bucket/key returned, no PUT to GitHub, no credentials in the result |
 | 37 | test_sync_fails_when_r2_upload_fails | test_sync_testlog_to_r2.py | workflow | Sync workflow failure path | R2 403 fails the run with `r2_upload_failed`, GitHub untouched |
+| 38 | test_no_backup_config_returns_empty | test_sync_testlog_to_r2.py | activity | No `R2_DATA_TO_BACKUP` set | Empty result, no R2 calls |
+| 39 | test_backs_up_configured_skills | test_sync_testlog_to_r2.py | activity | Skill backup happy path | `<destfolder>/<name>.md` in `destbucket`, SKILL.md content + assets, credentials not in result |
+| 40 | test_destbucket_falls_back_to_r2_bucket | test_sync_testlog_to_r2.py | activity | Missing destbucket/destfolder | Falls back to `R2_BUCKET_NAME` and `skills/` |
+| 41 | test_invalid_backup_json_is_non_retryable | test_sync_testlog_to_r2.py | activity | Malformed `R2_DATA_TO_BACKUP` | `r2_data_to_backup_not_json`, non-retryable |
+| 42 | test_unsupported_origin_is_non_retryable | test_sync_testlog_to_r2.py | activity | origin != ais skill | `r2_backup_origin_unsupported:<o>`, non-retryable |
+| 43 | test_invalid_skill_list_is_non_retryable | test_sync_testlog_to_r2.py | activity | `list` not a string list | `r2_backup_skill_list_invalid`, non-retryable |
+| 44 | test_unknown_skill_is_recorded_as_failed | test_sync_testlog_to_r2.py | activity | Skill not found | Recorded as `<name>:not_found` in `skills_failed`, other skills still backed up |
+| 45 | test_skill_fetch_failure_is_recorded_not_raised | test_sync_testlog_to_r2.py | activity | Skills API error | Recorded in `skills_failed`, run succeeds (best-effort) |
+| 46 | test_sync_result_includes_skills_backup | test_sync_testlog_to_r2.py | workflow | Sync workflow with backup config | Result carries `skills_backed_up`/`skills_failed`; workbook and skill objects both in R2 |
 
 Rows 16-18 are one test function parametrized over three signal pairs.
 
@@ -104,6 +113,8 @@ The worker runs as a managed Workflows deployment named `update-github-log-worke
 | `R2_SECRET_ACCESS_KEY` | `r2_secret_access_key` |
 | `R2_ENDPOINT_URL` | `r2_endpoint_url` |
 | `R2_BUCKET_NAME` | `r2_bucket_name_docs` |
+| `R2_DATA_TO_BACKUP` | `r2_data_to_backup` |
+| `SKILLS_API_KEY` | `skillsapikey` |
 
 **Scheduled job**
 
@@ -116,7 +127,7 @@ The worker runs as a managed Workflows deployment named `update-github-log-worke
 
 **How to deploy**
 
-1. Create the workspace secrets (`githubtoken`, `fileapikey`, `githubblogowner`, `githublogrepo`, plus `r2_access_key_id`, `r2_secret_access_key`, `r2_endpoint_url`, `r2_bucket_name_docs` for the R2 copy) in the Mistral workspace. Values live only in the workspace secrets — never in this repo, the code, or a conversation.
+1. Create the workspace secrets (`githubtoken`, `fileapikey`, `githubblogowner`, `githublogrepo`, plus `r2_access_key_id`, `r2_secret_access_key`, `r2_endpoint_url`, `r2_bucket_name_docs`, `r2_data_to_backup` and optionally `skillsapikey` for the R2 copy and skill backup) in the Mistral workspace. Values live only in the workspace secrets — never in this repo, the code, or a conversation. `R2_DATA_TO_BACKUP` holds no credentials, just the backup config JSON.
 2. In Mistral Studio, open Build → Workflows → Deployments and create (or edit) the `update-github-log-worker` deployment with the repository, branch, build directory, Dockerfile path and replica count from the table above.
 3. Bind the secrets as environment variables using the mapping table (`GITHUB_TOKEN=githubtoken`, and so on).
 4. Create the scheduled job: workflow `purge-testlog-files` on this deployment, schedule spec every 10 minutes. The worker registers no schedules itself (`worker/entrypoints/worker.py` delegates that to the deployment init step), so without this schedule the Files API uploads are never purged and published workbooks live until manual deletion.

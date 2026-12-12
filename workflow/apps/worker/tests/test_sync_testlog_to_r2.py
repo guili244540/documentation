@@ -8,6 +8,8 @@ the full workflow in Temporal's time-skipping test environment.
 
 import asyncio
 import base64
+import json
+from types import SimpleNamespace
 
 import pytest
 from botocore.exceptions import ClientError
@@ -29,6 +31,7 @@ from worker.workflows import sync_testlog_to_r2
 from worker.workflows.sync_testlog_to_r2 import (
     R2UploadInput,
     SyncTestLogToR2,
+    r2_backup_skills,
     r2_upload_testlog,
 )
 from worker.workflows.update_github_log import XLSX_MEDIA_TYPE, read_testlog
@@ -165,7 +168,7 @@ async def start_and_run(temporal_env, input: dict) -> dict:
     async with create_test_worker(
         temporal_env,
         workflows=[SyncTestLogToR2],
-        activities=[read_testlog, r2_upload_testlog],
+        activities=[read_testlog, r2_upload_testlog, r2_backup_skills],
     ):
         handle = await temporal_env.client.start_workflow(
             "sync-testlog-to-r2",
@@ -186,6 +189,7 @@ async def test_sync_copies_served_workbook_to_r2(
     install_fake_files(monkeypatch, FakeFilesAPI())
     fake_r2 = FakeR2()
     install_fake_r2(monkeypatch, fake_r2)
+    monkeypatch.delenv("R2_DATA_TO_BACKUP", raising=False)
 
     result = await start_and_run(temporal_env, {})
 
@@ -194,6 +198,8 @@ async def test_sync_copies_served_workbook_to_r2(
     assert result["size_bytes"] == len(base64.b64decode(served_b64))
     assert result["r2_bucket"] == "docs"
     assert result["r2_key"] == FILE_NAME
+    assert result["skills_backed_up"] == []
+    assert result["skills_failed"] == []
     assert "r2-secret-key" not in str(result)
     assert len(fake_r2.put_objects) == 1
     assert fake_r2.put_objects[0]["Body"] == base64.b64decode(served_b64)
@@ -207,9 +213,225 @@ async def test_sync_fails_when_r2_upload_fails(
     install_fake_github(monkeypatch, fake_github)
     install_fake_files(monkeypatch, FakeFilesAPI())
     install_fake_r2(monkeypatch, FakeR2(error=client_error("AccessDenied", 403)))
+    monkeypatch.delenv("R2_DATA_TO_BACKUP", raising=False)
 
     with pytest.raises(Exception) as exc_info:
         await start_and_run(temporal_env, {})
 
     assert "r2_upload_failed:AccessDenied(403)" in error_text(exc_info.value)
     assert fake_github.put_payloads == []
+
+
+BACKUP_ENV = json.dumps(
+    {
+        "skill": {
+            "origin": "aiskill",
+            "list": ["update-github-log", "sync-testlog-to-r2"],
+            "destbucket": "docs",
+            "destfolder": "skill",
+        }
+    }
+)
+
+SKILLS = {
+    "update-github-log": {"body": "# Skill: update-github-log\n\nLog tests.", "version": 38},
+    "sync-testlog-to-r2": {
+        "body": "# Skill: sync-testlog-to-r2\n\nBack up to R2.",
+        "assets": {"scripts/run.sh": "#!/bin/sh\necho hi\n"},
+    },
+}
+
+
+class FakeSkillsAPI:
+    """Serves the Mistral skills API from memory: name -> definition."""
+
+    def __init__(self, skills: dict[str, dict], fail: set[str] | None = None) -> None:
+        self.skills = skills
+        self.fail = fail or set()
+
+    def client(self) -> SimpleNamespace:
+        api = self
+
+        class _Skills:
+            async def list_async(self, *, page_size=None, page_token=None, **kwargs):
+                entries = [SimpleNamespace(id=f"id-{name}", name=name) for name in api.skills]
+                return SimpleNamespace(data=entries, next_page_token=None)
+
+            async def get_async(self, *, skill_id, version=None, **kwargs):
+                name = skill_id.removeprefix("id-")
+                if name in api.fail:
+                    raise RuntimeError("skills api unavailable")
+                spec = api.skills[name]
+                definition = SimpleNamespace(
+                    description=spec.get("description", f"Skill {name}"),
+                    body=spec.get("body", f"# Skill: {name}\n"),
+                    assets={
+                        path: SimpleNamespace(text_content=text)
+                        for path, text in spec.get("assets", {}).items()
+                    },
+                )
+                return SimpleNamespace(
+                    id=skill_id,
+                    name=name,
+                    version=spec.get("version", 1),
+                    notes=None,
+                    aliases=["main"],
+                    sharing_scope="workspace",
+                    definition=definition,
+                )
+
+        return SimpleNamespace(beta=SimpleNamespace(skills=_Skills()))
+
+
+def install_fake_skills(monkeypatch: pytest.MonkeyPatch, fake: FakeSkillsAPI) -> None:
+    monkeypatch.setattr(sync_testlog_to_r2, "_skills_client", lambda: fake.client())
+    monkeypatch.setenv("SKILLS_API_KEY", "skills-key")
+
+
+async def test_no_backup_config_returns_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_r2(monkeypatch, FakeR2())
+    monkeypatch.delenv("R2_DATA_TO_BACKUP", raising=False)
+
+    result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput())
+
+    assert result.backed_up == []
+    assert result.failed == []
+
+
+async def test_backs_up_configured_skills(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_r2 = FakeR2()
+    install_fake_r2(monkeypatch, fake_r2)
+    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
+    monkeypatch.setenv("R2_DATA_TO_BACKUP", BACKUP_ENV)
+
+    result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput())
+
+    assert result.backed_up == ["update-github-log", "sync-testlog-to-r2"]
+    assert result.failed == []
+    puts = {p["Key"]: p for p in fake_r2.put_objects}
+    assert set(puts) == {
+        "skill/update-github-log.md",
+        "skill/sync-testlog-to-r2.md",
+        "skill/sync-testlog-to-r2/assets/scripts/run.sh",
+    }
+    for put in puts.values():
+        assert put["Bucket"] == "docs"  # destbucket from R2_DATA_TO_BACKUP
+    md = puts["skill/update-github-log.md"]
+    assert md["ContentType"] == "text/markdown"
+    body = md["Body"].decode("utf-8")
+    assert body.startswith("---\nname: update-github-log\n")
+    assert "version: 38" in body
+    assert "# Skill: update-github-log" in body
+    asset = puts["skill/sync-testlog-to-r2/assets/scripts/run.sh"]
+    assert asset["Body"].decode("utf-8") == "#!/bin/sh\necho hi\n"
+    assert "skills-key" not in str(result)
+
+
+async def test_destbucket_falls_back_to_r2_bucket(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_r2 = FakeR2()
+    install_fake_r2(monkeypatch, fake_r2)
+    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
+    monkeypatch.setenv(
+        "R2_DATA_TO_BACKUP",
+        json.dumps({"skill": {"origin": "aiskill", "list": ["update-github-log"]}}),
+    )
+
+    result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput())
+
+    assert result.backed_up == ["update-github-log"]
+    assert fake_r2.put_objects[0]["Bucket"] == "docs"  # R2_BUCKET_NAME fallback
+    assert fake_r2.put_objects[0]["Key"] == "skills/update-github-log.md"  # default folder
+
+
+async def test_invalid_backup_json_is_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_r2(monkeypatch, FakeR2())
+    monkeypatch.setenv("R2_DATA_TO_BACKUP", "{skill:{origin:aiskill}}")
+
+    with pytest.raises(WorkflowError, match="r2_data_to_backup_not_json") as exc_info:
+        await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput())
+
+    assert exc_info.value.non_retryable is True
+
+
+async def test_unsupported_origin_is_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_r2(monkeypatch, FakeR2())
+    monkeypatch.setenv(
+        "R2_DATA_TO_BACKUP",
+        json.dumps({"skill": {"origin": "github", "list": ["update-github-log"]}}),
+    )
+
+    with pytest.raises(WorkflowError, match="r2_backup_origin_unsupported:github") as exc_info:
+        await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput())
+
+    assert exc_info.value.non_retryable is True
+
+
+async def test_invalid_skill_list_is_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_r2(monkeypatch, FakeR2())
+    monkeypatch.setenv(
+        "R2_DATA_TO_BACKUP",
+        json.dumps({"skill": {"origin": "aiskill", "list": "update-github-log"}}),
+    )
+
+    with pytest.raises(WorkflowError, match="r2_backup_skill_list_invalid") as exc_info:
+        await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput())
+
+    assert exc_info.value.non_retryable is True
+
+
+async def test_unknown_skill_is_recorded_as_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_r2 = FakeR2()
+    install_fake_r2(monkeypatch, fake_r2)
+    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
+    monkeypatch.setenv(
+        "R2_DATA_TO_BACKUP",
+        json.dumps(
+            {
+                "skill": {
+                    "origin": "aiskill",
+                    "list": ["update-github-log", "no-such-skill"],
+                    "destbucket": "docs",
+                    "destfolder": "skill",
+                }
+            }
+        ),
+    )
+
+    result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput())
+
+    assert result.backed_up == ["update-github-log"]
+    assert result.failed == ["no-such-skill:not_found"]
+    assert [p["Key"] for p in fake_r2.put_objects] == ["skill/update-github-log.md"]
+
+
+async def test_skill_fetch_failure_is_recorded_not_raised(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_r2(monkeypatch, FakeR2())
+    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS, fail={"sync-testlog-to-r2"}))
+    monkeypatch.setenv("R2_DATA_TO_BACKUP", BACKUP_ENV)
+
+    result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput())
+
+    assert result.backed_up == ["update-github-log"]
+    assert result.failed == ["sync-testlog-to-r2:RuntimeError"]
+
+
+async def test_sync_result_includes_skills_backup(
+    temporal_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served_b64 = make_workbook_b64([[1, None, "old", None, None, 5]])
+    fake_github = FakeGitHub(served_b64)
+    install_fake_github(monkeypatch, fake_github)
+    install_fake_files(monkeypatch, FakeFilesAPI())
+    fake_r2 = FakeR2()
+    install_fake_r2(monkeypatch, fake_r2)
+    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
+    monkeypatch.setenv("R2_DATA_TO_BACKUP", BACKUP_ENV)
+
+    result = await start_and_run(temporal_env, {})
+
+    assert result["r2_key"] == FILE_NAME
+    assert result["skills_backed_up"] == ["update-github-log", "sync-testlog-to-r2"]
+    assert result["skills_failed"] == []
+    keys = {p["Key"] for p in fake_r2.put_objects}
+    assert FILE_NAME in keys
+    assert "skill/update-github-log.md" in keys

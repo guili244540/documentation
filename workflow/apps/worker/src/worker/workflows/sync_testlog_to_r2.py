@@ -22,6 +22,10 @@ Run shape (deterministic workflow, side effects in activities)::
     read_testlog        GET the workbook (bytes + blob sha + file name; also publishes
                         it to the Mistral Files API, like ``download-testlog``)
     r2_upload_testlog   put_object the bytes to the fixed key in the configured bucket
+    r2_backup_skills    when ``R2_DATA_TO_BACKUP`` names skills, back each up as
+                        ``<destfolder>/<name>.md`` (SKILL.md form, restorable via
+                        ``write_skill``) in ``destbucket`` — best-effort, secondary
+                        to the workbook copy
 """
 
 from __future__ import annotations
@@ -61,6 +65,8 @@ class SyncTestLogToR2Output(BaseModel):
     size_bytes: int
     r2_bucket: str
     r2_key: str
+    skills_backed_up: list[str] = []
+    skills_failed: list[str] = []
 
 
 def _r2_config() -> dict[str, str | None]:
@@ -166,9 +172,182 @@ async def r2_upload_testlog(params: R2UploadInput) -> R2UploadResult:
     return R2UploadResult(synced=True, bucket=bucket, key=key)
 
 
+class BackupSkillsInput(BaseModel):
+    """``r2-backup-skills`` takes no business input; its configuration is worker env."""
+
+
+class BackupSkillsResult(BaseModel):
+    backed_up: list[str] = []
+    failed: list[str] = []
+
+
+def _skills_backup_config(cfg: dict[str, str | None]) -> dict[str, object] | None:
+    """Parse the ``R2_DATA_TO_BACKUP`` env var into a skill-backup config.
+
+    Expected shape: ``{"skill": {"origin": "aiskill", "list": [...], "destbucket": ...,
+    "destfolder": ...}}``. Unset/empty, or no ``skill`` key, means no skill backup.
+    ``destbucket`` falls back to the workbook bucket; ``destfolder`` defaults to
+    ``skills``. Malformed values are non-retryable configuration errors.
+    """
+    import json
+
+    raw = os.environ.get("R2_DATA_TO_BACKUP", "").strip()
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise workflows.WorkflowError("r2_data_to_backup_not_json", non_retryable=True) from None
+    if not isinstance(data, dict):
+        raise workflows.WorkflowError("r2_data_to_backup_not_an_object", non_retryable=True)
+    skill_cfg = data.get("skill")
+    if skill_cfg is None:
+        return None
+    if not isinstance(skill_cfg, dict):
+        raise workflows.WorkflowError("r2_data_to_backup_not_an_object", non_retryable=True)
+    origin = skill_cfg.get("origin")
+    if origin != "aiskill":
+        raise workflows.WorkflowError(
+            f"r2_backup_origin_unsupported:{origin}", non_retryable=True
+        )
+    names = skill_cfg.get("list") or []
+    if not isinstance(names, list) or not all(
+        isinstance(name, str) and name.strip() for name in names
+    ):
+        raise workflows.WorkflowError("r2_backup_skill_list_invalid", non_retryable=True)
+    bucket = skill_cfg.get("destbucket") or cfg["bucket"]
+    folder = str(skill_cfg.get("destfolder") or "skills").strip("/")
+    return {"names": [name.strip() for name in names], "bucket": bucket, "folder": folder}
+
+
+def _skills_client() -> object:
+    """The Mistral client for the skills API. Tests monkeypatch this seam.
+
+    Prefers ``SKILLS_API_KEY`` (a workspace API key with skills read access), then
+    ``FILES_API_KEY``; falls back to the app's own credential. The worker's
+    service-account token is scoped to the Workflows control plane.
+    """
+    from utils.mistral import mistral_client, mistral_client_with_api_key
+
+    api_key = os.environ.get("SKILLS_API_KEY", "").strip() or os.environ.get(
+        "FILES_API_KEY", ""
+    ).strip()
+    if api_key:
+        return mistral_client_with_api_key(api_key)
+    return mistral_client()
+
+
+async def _fetch_skill(client: object, name: str) -> object | None:
+    """Resolve a skill by name (latest version) via the skills API; ``None`` when absent."""
+    page_token = None
+    while True:
+        response = await client.beta.skills.list_async(page_size=100, page_token=page_token)
+        for skill in response.data or []:
+            if skill.name == name:
+                return await client.beta.skills.get_async(skill_id=skill.id)
+        page_token = response.next_page_token
+        if not page_token:
+            return None
+
+
+def _skill_to_markdown(skill: object) -> str:
+    """Serialise a skill as SKILL.md (frontmatter + body) — the form ``write_skill`` accepts."""
+    import json
+
+    definition = skill.definition
+    lines = ["---", f"name: {skill.name}"]
+    if definition.description:
+        lines.append(f"description: {json.dumps(definition.description)}")
+    lines.append(f"version: {skill.version}")
+    if skill.sharing_scope:
+        lines.append(f"sharing: {skill.sharing_scope}")
+    if skill.aliases:
+        lines.append("aliases:")
+        lines.extend(f"- {alias}" for alias in skill.aliases)
+    if skill.notes:
+        lines.append(f"notes: {json.dumps(skill.notes)}")
+    lines.extend(["---", "", definition.body or "", ""])
+    return "\n".join(lines)
+
+
+def _skill_assets(skill: object) -> dict[str, str]:
+    """Asset path -> text content of a skill's definition."""
+    assets = getattr(skill.definition, "assets", None) or {}
+    out: dict[str, str] = {}
+    for path, asset in assets.items():
+        text = getattr(asset, "text_content", None) or getattr(asset, "raw_content", None)
+        if isinstance(text, str):
+            out[path] = text
+    return out
+
+
+@workflows.activity(
+    name="r2-backup-skills",
+    start_to_close_timeout=timedelta(seconds=120),
+    retry_policy_max_attempts=3,
+    retry_policy_backoff_coefficient=2.0,
+)
+async def r2_backup_skills(params: BackupSkillsInput) -> BackupSkillsResult:
+    """Back up the configured Vibe skills to R2 as SKILL.md files, plus any assets.
+
+    Objects land at ``<destfolder>/<name>.md`` in ``destbucket`` (both from
+    ``R2_DATA_TO_BACKUP``), overwritten each run. Best-effort and secondary to the
+    workbook copy: a missing or failing skill is recorded in ``failed`` and does not
+    fail the run. A Mistral API + S3 call, so it stays out of ``GITHUB_API_RATE_LIMIT``.
+    Credentials never appear in the result or the logs.
+    """
+    import structlog
+
+    logger = structlog.get_logger("workflows.r2_backup_skills")
+    cfg = _r2_config()
+    backup = _skills_backup_config(cfg)
+    if backup is None:
+        return BackupSkillsResult()
+    bucket = backup["bucket"]
+    folder = backup["folder"]
+    r2 = _r2_client(cfg)
+    skills = _skills_client()
+    backed_up: list[str] = []
+    failed: list[str] = []
+    for name in backup["names"]:
+        try:
+            skill = await _fetch_skill(skills, name)
+            if skill is None:
+                failed.append(f"{name}:not_found")
+                logger.warning("r2_backup_skills: skill not found", skill=name)
+                continue
+            key = f"{folder}/{name}.md"
+            r2.put_object(
+                Bucket=bucket,
+                Key=key,
+                Body=_skill_to_markdown(skill).encode("utf-8"),
+                ContentType="text/markdown",
+            )
+            for path, text in _skill_assets(skill).items():
+                r2.put_object(
+                    Bucket=bucket,
+                    Key=f"{folder}/{name}/assets/{path}",
+                    Body=text.encode("utf-8"),
+                    ContentType="text/plain",
+                )
+            backed_up.append(name)
+            logger.info("r2_backup_skills: backed up", skill=name, bucket=bucket, key=key)
+        except workflows.WorkflowError:
+            raise
+        except Exception as error:
+            failed.append(f"{name}:{type(error).__name__}")
+            logger.warning(
+                "r2_backup_skills: backup failed",
+                skill=name,
+                bucket=bucket,
+                error=type(error).__name__,
+            )
+    return BackupSkillsResult(backed_up=backed_up, failed=failed)
+
+
 @workflows.workflow.define(name="sync-testlog-to-r2")
 class SyncTestLogToR2:
-    """Copy the current workbook from GitHub to R2, independently of ``update-github-log``."""
+    """Copy the current workbook (and configured skills) from GitHub/Vibe to R2."""
 
     @workflows.workflow.entrypoint
     async def run(self, data: SyncTestLogToR2Input) -> SyncTestLogToR2Output:
@@ -181,10 +360,13 @@ class SyncTestLogToR2:
                 file_name=state.file_name,
             )
         )
+        backup = await r2_backup_skills(BackupSkillsInput())
         return SyncTestLogToR2Output(
             file_name=state.file_name,
             blob_sha=state.blob_sha,
             size_bytes=len(base64.b64decode(state.base64_content)),
             r2_bucket=upload.bucket,
             r2_key=upload.key,
+            skills_backed_up=backup.backed_up,
+            skills_failed=backup.failed,
         )
