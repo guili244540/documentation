@@ -34,13 +34,15 @@ from worker.workflows.sync_testlog_to_r2 import (
     SyncTestLogToR2,
     r2_backup_prefix,
     r2_backup_skills,
+    r2_prune_backups,
     r2_upload_testlog,
 )
 from worker.workflows.update_github_log import XLSX_MEDIA_TYPE, read_testlog
 
 CONTENT = b"fake-xlsx-bytes"
 FILE_NAME = "Response Repository Matrix.xlsx"
-PREFIX = "bk20261212221500"
+PREFIX = "bk/20261212221500"
+NOW_TS = "20261212221500"
 
 R2_ENV = {
     "R2_ACCESS_KEY_ID": "r2-access-key",
@@ -51,11 +53,15 @@ R2_ENV = {
 
 
 class FakeR2:
-    """Serves the S3 ``put_object`` call from memory."""
+    """Serves the S3 ``put_object``/``list_objects_v2``/``delete_objects`` calls from memory."""
 
     def __init__(self, error: Exception | None = None) -> None:
         self.put_objects: list[dict] = []
         self.error = error
+        self.objects: dict[str, bytes] = {}
+        self.deleted: list[str] = []
+        self.list_error: Exception | None = None
+        self.delete_error: Exception | None = None
 
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> dict:
         if self.error is not None:
@@ -63,7 +69,37 @@ class FakeR2:
         self.put_objects.append(
             {"Bucket": Bucket, "Key": Key, "Body": Body, "ContentType": ContentType}
         )
+        self.objects[Key] = Body
         return {"ETag": '"fake-etag"'}
+
+    def list_objects_v2(self, *, Bucket: str, Prefix: str = "", ContinuationToken=None, **kwargs) -> dict:
+        if self.list_error is not None:
+            raise self.list_error
+        keys = sorted(key for key in self.objects if key.startswith(Prefix))
+        start = int(ContinuationToken) if ContinuationToken else 0
+        page = keys[start : start + 2]
+        truncated = start + 2 < len(keys)
+        return {
+            "IsTruncated": truncated,
+            "Contents": [{"Key": key} for key in page],
+            "NextContinuationToken": str(start + 2) if truncated else None,
+        }
+
+    def delete_objects(self, *, Bucket: str, Delete: dict) -> dict:
+        if self.delete_error is not None:
+            raise self.delete_error
+        keys = [obj["Key"] for obj in Delete["Objects"]]
+        self.deleted.extend(keys)
+        for key in keys:
+            self.objects.pop(key, None)
+        return {"Deleted": [{"Key": key} for key in keys]}
+
+    def delete_object(self, *, Bucket: str, Key: str) -> dict:
+        if self.delete_error is not None:
+            raise self.delete_error
+        self.deleted.append(Key)
+        self.objects.pop(Key, None)
+        return {}
 
 
 def client_error(code: str, status: int) -> ClientError:
@@ -113,7 +149,7 @@ async def test_upload_puts_workbook_under_timestamp_prefix(
 async def test_backup_prefix_matches_bk_timestamp_format() -> None:
     result = await r2_backup_prefix(sync_testlog_to_r2.BackupPrefixInput())
 
-    assert re.fullmatch(r"bk\d{14}", result.prefix)
+    assert re.fullmatch(r"bk/\d{14}", result.prefix)
 
 
 async def test_custom_object_key_is_used_verbatim_without_prefix(
@@ -183,7 +219,13 @@ async def start_and_run(temporal_env, input: dict) -> dict:
     async with create_test_worker(
         temporal_env,
         workflows=[SyncTestLogToR2],
-        activities=[read_testlog, r2_backup_prefix, r2_upload_testlog, r2_backup_skills],
+        activities=[
+            read_testlog,
+            r2_backup_prefix,
+            r2_prune_backups,
+            r2_upload_testlog,
+            r2_backup_skills,
+        ],
     ):
         handle = await temporal_env.client.start_workflow(
             "sync-testlog-to-r2",
@@ -216,6 +258,9 @@ async def test_sync_copies_served_workbook_to_r2(
     assert result["r2_backup_prefix"] == PREFIX
     assert result["skills_backed_up"] == []
     assert result["skills_failed"] == []
+    assert result["pruned_folders"] == 0
+    assert result["pruned_objects"] == 0
+    assert result["prune_errors"] == []
     assert "r2-secret-key" not in str(result)
     assert len(fake_r2.put_objects) == 1
     assert fake_r2.put_objects[0]["Body"] == base64.b64decode(served_b64)
@@ -490,3 +535,143 @@ async def test_sync_result_includes_skills_backup(
     assert f"{PREFIX}/{FILE_NAME}" in keys
     assert f"{PREFIX}/skill/update-github-log.md" in keys
     assert all(key.startswith(f"{PREFIX}/") for key in keys)  # one prefix per run
+
+
+def seed_backup_folders(fake: FakeR2, folders: list[str]) -> None:
+    """Seed two objects per ``bk/<ts>/`` folder into the fake bucket."""
+    for ts in folders:
+        fake.objects[f"bk/{ts}/Response Repository Matrix.xlsx"] = b"old-xlsx"
+        fake.objects[f"bk/{ts}/skill/some-skill.md"] = b"old-md"
+
+
+async def test_prune_deletes_over_one_year_and_keeps_monthly_snapshots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeR2()
+    install_fake_r2(monkeypatch, fake)
+    folders = [
+        "20251201120000",  # > 1 year old -> deleted
+        "20251212221500",  # exactly 1 year old -> monthly rule (only one in 202512) -> kept
+        "20261101120000",  # > 1 week, older snapshot of 202611 -> deleted
+        "20261120120000",  # > 1 week, newest of 202611 -> kept
+        "20261201120000",  # > 1 week, not newest of 202612 -> deleted
+        "20261208221500",  # exactly 1 week old -> kept
+        "20261209000000",  # < 1 week -> kept
+        NOW_TS,  # the current run -> kept
+    ]
+    fake.objects["bk/not-a-timestamp/file.txt"] = b"keep-me"  # non-ts segment untouched
+    seed_backup_folders(fake, folders)
+
+    result = await r2_prune_backups(
+        sync_testlog_to_r2.PruneBackupsInput(now_ts=NOW_TS)
+    )
+
+    assert sorted(result.deleted_folders) == ["20251201120000", "20261101120000", "20261201120000"]
+    assert result.deleted_objects == 3 * 2
+    assert result.errors == []
+    remaining = sorted(fake.objects)
+    assert remaining == [
+        "bk/20251212221500/Response Repository Matrix.xlsx",
+        "bk/20251212221500/skill/some-skill.md",
+        "bk/20261120120000/Response Repository Matrix.xlsx",
+        "bk/20261120120000/skill/some-skill.md",
+        "bk/20261208221500/Response Repository Matrix.xlsx",
+        "bk/20261208221500/skill/some-skill.md",
+        "bk/20261209000000/Response Repository Matrix.xlsx",
+        "bk/20261209000000/skill/some-skill.md",
+        f"bk/{NOW_TS}/Response Repository Matrix.xlsx",
+        f"bk/{NOW_TS}/skill/some-skill.md",
+        "bk/not-a-timestamp/file.txt",
+    ]
+
+
+async def test_prune_keeps_newest_folder_of_each_previous_month_within_one_year(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeR2()
+    install_fake_r2(monkeypatch, fake)
+    # three folders in month 202610, all between 1 week and 1 year old
+    seed_backup_folders(fake, ["20261005120000", "20261015120000", "20261025120000"])
+
+    result = await r2_prune_backups(
+        sync_testlog_to_r2.PruneBackupsInput(now_ts=NOW_TS)
+    )
+
+    assert result.deleted_folders == ["20261005120000", "20261015120000"]
+    assert fake.objects == {
+        "bk/20261025120000/Response Repository Matrix.xlsx": b"old-xlsx",
+        "bk/20261025120000/skill/some-skill.md": b"old-md",
+    }
+
+
+async def test_prune_list_failure_is_reported_not_raised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeR2()
+    install_fake_r2(monkeypatch, fake)
+    fake.list_error = client_error("AccessDenied", 403)
+    seed_backup_folders(fake, ["20200101000000"])
+
+    result = await r2_prune_backups(
+        sync_testlog_to_r2.PruneBackupsInput(now_ts=NOW_TS)
+    )
+
+    assert result.deleted_folders == []
+    assert result.deleted_objects == 0
+    assert len(result.errors) == 1
+    assert result.errors[0].startswith("list:AccessDenied(403)")
+    assert fake.deleted == []
+
+
+async def test_prune_delete_failure_is_reported_not_raised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeR2()
+    install_fake_r2(monkeypatch, fake)
+    fake.delete_error = client_error("ServiceUnavailable", 503)
+    seed_backup_folders(fake, ["20200101000000"])
+
+    result = await r2_prune_backups(
+        sync_testlog_to_r2.PruneBackupsInput(now_ts=NOW_TS)
+    )
+
+    assert result.deleted_folders == []
+    assert result.deleted_objects == 0
+    assert len(result.errors) == 1
+    assert result.errors[0].startswith("delete:20200101000000:ServiceUnavailable(503)")
+    assert len(fake.deleted) == 0  # nothing actually deleted
+
+
+async def test_prune_missing_config_is_non_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_fake_r2(monkeypatch, FakeR2())
+    monkeypatch.delenv("R2_BUCKET_NAME")
+
+    with pytest.raises(WorkflowError, match="r2_not_configured") as exc_info:
+        await r2_prune_backups(sync_testlog_to_r2.PruneBackupsInput(now_ts=NOW_TS))
+
+    assert exc_info.value.non_retryable is True
+
+
+async def test_sync_prunes_old_backups_before_uploading(
+    temporal_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served_b64 = make_workbook_b64([[1, None, "old", None, None, 5]])
+    fake_github = FakeGitHub(served_b64)
+    install_fake_github(monkeypatch, fake_github)
+    install_fake_files(monkeypatch, FakeFilesAPI())
+    fake_r2 = FakeR2()
+    install_fake_r2(monkeypatch, fake_r2)
+    monkeypatch.delenv("R2_ADDITIONAL", raising=False)
+    fake_r2.objects["bk/20200101000000/Response Repository Matrix.xlsx"] = b"ancient"
+    fake_r2.objects[f"bk/{NOW_TS}/keep.txt"] = b"current-run"
+
+    result = await start_and_run(temporal_env, {})
+
+    assert result["pruned_folders"] == 1
+    assert result["pruned_objects"] == 1
+    assert result["prune_errors"] == []
+    assert fake_r2.deleted == ["bk/20200101000000/Response Repository Matrix.xlsx"]
+    assert f"bk/{NOW_TS}/keep.txt" in fake_r2.objects  # current run folder never pruned
+    assert result["r2_key"] == f"{PREFIX}/{FILE_NAME}"
