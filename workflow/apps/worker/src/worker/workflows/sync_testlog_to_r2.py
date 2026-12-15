@@ -12,24 +12,29 @@ workspace secrets as ``R2_ACCESS_KEY_ID``, ``R2_SECRET_ACCESS_KEY``, ``R2_ENDPOI
 and ``R2_BUCKET_NAME``, and every R2 call happens inside an activity, so the credentials
 never cross the workflow boundary and never appear in logs or results. R2 is
 S3-compatible, so the upload is a plain ``put_object`` with boto3 (region ``auto``, SigV4,
-path-style addressing). Every run writes under its own timestamped prefix
-``bkYYYYMMDDHHMISS`` (UTC): the workbook lands at ``bk<ts>/<file name>`` and the skills at
-``bk<ts>/<destfolder>/<name>.md``, so each run keeps its own backup folder instead of
-overwriting the previous one. An explicit ``R2_OBJECT_KEY`` is still used verbatim (no
-prefix) as an escape hatch. A failed upload fails the run — the transfer is this
-workflow's only purpose — after the activity retry policy has had its attempts; missing
-configuration is non-retryable.
+path-style addressing). Every run writes under its own backup folder ``bk/<ts>``, where
+``<ts>`` is the 14-digit UTC timestamp ``YYYYMMDDHHMISS``: the workbook lands at
+``bk/<ts>/<file name>`` and the skills at ``bk/<ts>/<destfolder>/<name>.md``, so each run
+keeps its own backup folder instead of overwriting the previous one. An explicit
+``R2_OBJECT_KEY`` is still used verbatim (no prefix) as an escape hatch. Every run also
+prunes ``bk/`` (see ``r2_prune_backups``): folders older than 1 year are deleted, folders
+older than 1 week survive only as the newest folder of their calendar month, and newer
+folders are all kept. A failed upload fails the run — the transfer is this workflow's
+only purpose — after the activity retry policy has had its attempts; missing configuration
+is non-retryable. Pruning is best-effort: its errors are reported in the output, not raised.
 
 Run shape (deterministic workflow, side effects in activities)::
 
-    r2_backup_prefix    mint the run's ``bkYYYYMMDDHHMISS`` prefix (UTC clock read, inside
+    r2_backup_prefix    mint the run's ``bk/<ts>`` backup folder (UTC clock read, inside
                         an activity so the workflow stays deterministic)
+    r2_prune_backups    delete old ``bk/<ts>/`` folders per the retention policy
+                        (best-effort; results reported in the output)
     read_testlog        GET the workbook (bytes + blob sha + file name; also publishes
                         it to the Mistral Files API, like ``download-testlog``)
-    r2_upload_testlog   put_object the bytes to ``bk<ts>/<file name>`` in the configured
+    r2_upload_testlog   put_object the bytes to ``bk/<ts>/<file name>`` in the configured
                         bucket (``R2_OBJECT_KEY``, when set, is used verbatim)
     r2_backup_skills    when ``R2_ADDITIONAL`` names skills, back each up as
-                        ``bk<ts>/<destfolder>/<name>.md`` (SKILL.md form, restorable via
+                        ``bk/<ts>/<destfolder>/<name>.md`` (SKILL.md form, restorable via
                         ``write_skill``) in ``destbucket`` — best-effort, secondary
                         to the workbook copy
 """
@@ -75,6 +80,9 @@ class SyncTestLogToR2Output(BaseModel):
     r2_backup_prefix: str
     skills_backed_up: list[str] = []
     skills_failed: list[str] = []
+    pruned_folders: int = 0
+    pruned_objects: int = 0
+    prune_errors: list[str] = []
 
 
 def _r2_config() -> dict[str, str | None]:
@@ -132,10 +140,13 @@ def _r2_error_detail(error: BaseException) -> tuple[str, bool]:
 
 
 def _backup_prefix_now() -> str:
-    """The run's backup prefix ``bkYYYYMMDDHHMISS`` (UTC). Tests monkeypatch this seam."""
+    """The run's backup folder ``bk/<ts>`` with ``<ts>`` = ``YYYYMMDDHHMISS`` (UTC).
+
+    Tests monkeypatch this seam.
+    """
     from datetime import UTC, datetime
 
-    return "bk" + datetime.now(UTC).strftime("%Y%m%d%H%M%S")
+    return "bk/" + datetime.now(UTC).strftime("%Y%m%d%H%M%S")
 
 
 class BackupPrefixInput(BaseModel):
@@ -151,13 +162,144 @@ class BackupPrefixResult(BaseModel):
     start_to_close_timeout=timedelta(seconds=10),
 )
 async def r2_backup_prefix(params: BackupPrefixInput) -> BackupPrefixResult:
-    """Mint the run's ``bkYYYYMMDDHHMISS`` backup prefix (UTC).
+    """Mint the run's ``bk/<ts>`` backup folder (UTC).
 
     A clock read, so it lives in an activity and the workflow stays deterministic: the
-    workflow calls this once per run and passes the prefix to the upload and backup
+    workflow calls this once per run and passes the prefix to the prune, upload and backup
     activities, so every object of the run lands in the same backup folder.
     """
     return BackupPrefixResult(prefix=_backup_prefix_now())
+
+
+class PruneBackupsInput(BaseModel):
+    """``r2-prune-backups`` takes the run's timestamp as ``now`` (UTC, ``YYYYMMDDHHMISS``)."""
+
+    now_ts: str
+
+
+class PruneBackupsResult(BaseModel):
+    deleted_folders: list[str] = []
+    deleted_objects: int = 0
+    errors: list[str] = []
+
+
+_BACKUP_ROOT = "bk/"
+_TS_FORMAT = "%Y%m%d%H%M%S"
+_ONE_WEEK = timedelta(weeks=1)
+_ONE_YEAR = timedelta(days=365)
+
+
+def _parse_ts(ts: str) -> object:
+    """Parse a 14-digit ``YYYYMMDDHHMISS`` folder name as an aware UTC datetime."""
+    from datetime import UTC, datetime
+
+    return datetime.strptime(ts, _TS_FORMAT).replace(tzinfo=UTC)
+
+
+def _folders_to_delete(folder_ts: list[str], now_ts: str) -> list[str]:
+    """Apply the retention policy to the timestamped ``bk/`` subfolders.
+
+    Folders older than 1 year are all deleted; folders older than 1 week survive only
+    as the newest folder of their calendar month (``YYYYMM``); newer folders are all
+    kept. ``folder_ts`` holds bare 14-digit names, ``now_ts`` the run's timestamp.
+    """
+    now = _parse_ts(now_ts)
+    by_month: dict[str, str] = {}
+    for ts in folder_ts:
+        month = ts[:6]
+        if month not in by_month or ts > by_month[month]:
+            by_month[month] = ts
+    to_delete = []
+    for ts in folder_ts:
+        age = now - _parse_ts(ts)
+        if age > _ONE_YEAR:
+            to_delete.append(ts)
+        elif age > _ONE_WEEK and by_month[ts[:6]] != ts:
+            to_delete.append(ts)
+    return to_delete
+
+
+@workflows.activity(
+    name="r2-prune-backups",
+    start_to_close_timeout=timedelta(seconds=120),
+    retry_policy_max_attempts=3,
+    retry_policy_backoff_coefficient=2.0,
+)
+async def r2_prune_backups(params: PruneBackupsInput) -> PruneBackupsResult:
+    """Prune old ``bk/<ts>/`` backup folders in the configured R2 bucket.
+
+    Lists every object under ``bk/``, groups the keys by their first path segment (the
+    ``<ts>`` folder), and deletes the folders selected by the retention policy: older than
+    1 year → all deleted; older than 1 week → only the newest folder of each calendar
+    month is kept; newer → all kept. Segments that are not 14-digit timestamps are left
+    untouched. Best-effort: listing/deletion errors are collected in ``errors`` and do
+    not fail the run; missing ``R2_*`` configuration stays non-retryable. Deletion uses
+    batched ``delete_objects`` (1000 keys per call). Credentials never appear in the
+    result or the logs.
+    """
+    import re
+
+    import structlog
+
+    logger = structlog.get_logger("workflows.r2_prune_backups")
+    cfg = _r2_config()
+    bucket = cfg["bucket"]
+    client = _r2_client(cfg)
+    keys_by_folder: dict[str, list[str]] = {}
+    errors: list[str] = []
+    try:
+        token = None
+        while True:
+            page = client.list_objects_v2(
+                Bucket=bucket, Prefix=_BACKUP_ROOT, ContinuationToken=token
+            )
+            for obj in page.get("Contents") or []:
+                key = obj["Key"]
+                segment = key[len(_BACKUP_ROOT):].split("/", 1)[0]
+                if re.fullmatch(r"\d{14}", segment):
+                    keys_by_folder.setdefault(segment, []).append(key)
+            if not page.get("IsTruncated"):
+                break
+            token = page.get("NextContinuationToken")
+    except Exception as error:
+        detail, _ = _r2_error_detail(error)
+        logger.warning("r2_prune_backups: list failed", bucket=bucket, error=detail)
+        errors.append(f"list:{detail}")
+        return PruneBackupsResult(errors=errors)
+    to_delete = _folders_to_delete(sorted(keys_by_folder), params.now_ts)
+    deleted_folders: list[str] = []
+    deleted_objects = 0
+    for ts in to_delete:
+        keys = keys_by_folder[ts]
+        folder_ok = True
+        for start in range(0, len(keys), 1000):
+            batch = keys[start : start + 1000]
+            try:
+                client.delete_objects(
+                    Bucket=bucket,
+                    Delete={"Objects": [{"Key": key} for key in batch], "Quiet": True},
+                )
+            except Exception as error:
+                detail, _ = _r2_error_detail(error)
+                logger.warning(
+                    "r2_prune_backups: delete failed", bucket=bucket, folder=ts, error=detail
+                )
+                errors.append(f"delete:{ts}:{detail}")
+                folder_ok = False
+                continue
+            deleted_objects += len(batch)
+        if folder_ok:
+            deleted_folders.append(ts)
+    if deleted_folders:
+        logger.info(
+            "r2_prune_backups: pruned",
+            bucket=bucket,
+            folders=deleted_folders,
+            objects=deleted_objects,
+        )
+    return PruneBackupsResult(
+        deleted_folders=deleted_folders, deleted_objects=deleted_objects, errors=errors
+    )
 
 
 @workflows.activity(
@@ -169,7 +311,7 @@ async def r2_backup_prefix(params: BackupPrefixInput) -> BackupPrefixResult:
 async def r2_upload_testlog(params: R2UploadInput) -> R2UploadResult:
     """Upload the workbook bytes to the run's timestamped key in the configured R2 bucket.
 
-    The key defaults to ``<backup_prefix>/<file name>`` (``bkYYYYMMDDHHMISS``), so every run
+    The key defaults to ``<backup_prefix>/<file name>`` (``bk/<ts>``), so every run
     keeps its own backup folder; an explicit ``R2_OBJECT_KEY`` is used verbatim instead.
     An S3/R2 call, so it stays out of ``GITHUB_API_RATE_LIMIT``.
     Configuration errors are non-retryable; 4xx responses are non-retryable, 429/5xx and
@@ -343,7 +485,7 @@ async def r2_backup_skills(params: BackupSkillsInput) -> BackupSkillsResult:
     """Back up the configured Vibe skills to R2 as SKILL.md files, plus any assets.
 
     Objects land at ``<backup_prefix>/<destfolder>/<name>.md`` in ``destbucket`` — each run
-    in its own ``bkYYYYMMDDHHMISS`` folder (``destbucket``/``destfolder`` from
+    in its own ``bk/<ts>`` folder (``destbucket``/``destfolder`` from
     ``R2_ADDITIONAL``). Best-effort and secondary to the workbook copy: a missing or
     failing skill is recorded in ``failed`` and does not fail the run. A Mistral API + S3
     call, so it stays out of ``GITHUB_API_RATE_LIMIT``. Credentials never appear in the
@@ -411,6 +553,9 @@ class SyncTestLogToR2:
         import base64
 
         prefix = await r2_backup_prefix(BackupPrefixInput())
+        prune = await r2_prune_backups(
+            PruneBackupsInput(now_ts=prefix.prefix.removeprefix("bk/"))
+        )
         state = await read_testlog(ReadTestLogInput())
         upload = await r2_upload_testlog(
             R2UploadInput(
@@ -429,4 +574,7 @@ class SyncTestLogToR2:
             r2_backup_prefix=prefix.prefix,
             skills_backed_up=backup.backed_up,
             skills_failed=backup.failed,
+            pruned_folders=len(prune.deleted_folders),
+            pruned_objects=prune.deleted_objects,
+            prune_errors=prune.errors,
         )
