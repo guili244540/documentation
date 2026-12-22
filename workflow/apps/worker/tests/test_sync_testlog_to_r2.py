@@ -1,9 +1,9 @@
-"""Tests for the ``sync-testlog-to-r2`` workflow and its ``r2-upload-testlog`` activity.
+"""Tests for the ``sync-testlog-to-r2`` workflow and its backup activities.
 
-The GitHub REST API is replaced through the ``_github_async_client`` seam (reused from
-``test_update_github_log``) and the S3 client through the ``_r2_client`` seam, so no test
-reaches the network. Activity tests call ``r2_upload_testlog`` directly; workflow tests run
-the full workflow in Temporal's time-skipping test environment.
+The GitHub contents API is replaced through the ``_github_async_client`` seam of
+``update_github_log`` (reused via import) and the S3 client through the ``_r2_client``
+seam, so no test reaches the network. Activity tests call the activities directly;
+workflow tests run the full workflow in Temporal's time-skipping test environment.
 """
 
 import asyncio
@@ -11,44 +11,65 @@ import base64
 import json
 import re
 from types import SimpleNamespace
+from urllib.parse import unquote
 
+import httpx
 import pytest
 from botocore.exceptions import ClientError
 
 from mistralai.workflows import WorkflowError
 from mistralai.workflows.testing import create_test_worker
 
-from test_update_github_log import (
-    CLIENT_TIMEOUT,
-    WORKFLOW_EXECUTION_TIMEOUT,
-    FakeFilesAPI,
-    FakeGitHub,
-    error_text,
-    install_fake_files,
-    install_fake_github,
-    make_workbook_b64,
-)
-from worker.workflows import sync_testlog_to_r2
+from test_update_github_log import CLIENT_TIMEOUT, WORKFLOW_EXECUTION_TIMEOUT
+from worker.workflows import sync_testlog_to_r2, update_github_log
 from worker.workflows.sync_testlog_to_r2 import (
-    R2UploadInput,
+    BackupFilesInput,
+    BackupSkillsInput,
+    BackupTimestampInput,
+    PruneBackupsInput,
     SyncTestLogToR2,
-    r2_backup_prefix,
+    r2_backup_files,
     r2_backup_skills,
+    r2_backup_timestamp,
     r2_prune_backups,
-    r2_upload_testlog,
 )
-from worker.workflows.update_github_log import XLSX_MEDIA_TYPE, read_testlog
+from worker.workflows.update_github_log import XLSX_MEDIA_TYPE
 
-CONTENT = b"fake-xlsx-bytes"
-FILE_NAME = "Response Repository Matrix.xlsx"
-PREFIX = "bk/20261212221500"
+WORKBOOK_PATH = "Response Repository Matrix.xlsx"
+README_PATH = "README.md"
+WORKBOOK_CONTENT = b"fake-xlsx-bytes"
+README_CONTENT = b"# fake readme\n"
 NOW_TS = "20261212221500"
+ROOT = "bk"
+PREFIX = f"{ROOT}/{NOW_TS}"
 
 R2_ENV = {
     "R2_ACCESS_KEY_ID": "r2-access-key",
     "R2_SECRET_ACCESS_KEY": "r2-secret-key",
     "R2_ENDPOINT_URL": "https://accountid.r2.cloudflarestorage.com",
-    "R2_BUCKET_NAME": "docs",
+}
+
+FILE_SECTION = {
+    "origin": "gitrepo",
+    "list": [WORKBOOK_PATH, README_PATH],
+    "destbucket": "docs",
+    "destfolder": "bk",
+    "destsubfolder": "files",
+}
+SKILL_SECTION = {
+    "origin": "aiskill",
+    "list": ["update-github-log", "sync-testlog-to-r2"],
+    "destbucket": "docs",
+    "destfolder": "bk",
+    "destsubfolder": "skill",
+}
+FILE_BACKUP_ENV = json.dumps({"file": FILE_SECTION})
+SKILL_BACKUP_ENV = json.dumps({"skill": SKILL_SECTION})
+BACKUP_ENV = json.dumps({"file": FILE_SECTION, "skill": SKILL_SECTION})
+
+GITHUB_FILES = {
+    WORKBOOK_PATH: (WORKBOOK_CONTENT, "blob-workbook"),
+    README_PATH: (README_CONTENT, "blob-readme"),
 }
 
 
@@ -58,7 +79,7 @@ class FakeR2:
     def __init__(self, error: Exception | None = None) -> None:
         self.put_objects: list[dict] = []
         self.error = error
-        self.objects: dict[str, bytes] = {}
+        self.objects: dict[tuple[str, str], bytes] = {}
         self.deleted: list[str] = []
         self.list_error: Exception | None = None
         self.delete_error: Exception | None = None
@@ -69,13 +90,15 @@ class FakeR2:
         self.put_objects.append(
             {"Bucket": Bucket, "Key": Key, "Body": Body, "ContentType": ContentType}
         )
-        self.objects[Key] = Body
+        self.objects[(Bucket, Key)] = Body
         return {"ETag": '"fake-etag"'}
 
     def list_objects_v2(self, *, Bucket: str, Prefix: str = "", ContinuationToken=None, **kwargs) -> dict:
         if self.list_error is not None:
             raise self.list_error
-        keys = sorted(key for key in self.objects if key.startswith(Prefix))
+        keys = sorted(
+            key for (bucket, key) in self.objects if bucket == Bucket and key.startswith(Prefix)
+        )
         start = int(ContinuationToken) if ContinuationToken else 0
         page = keys[start : start + 2]
         truncated = start + 2 < len(keys)
@@ -85,21 +108,14 @@ class FakeR2:
             "NextContinuationToken": str(start + 2) if truncated else None,
         }
 
-    def delete_objects(self, *, Bucket: str, Delete: dict) -> dict:
+    def delete_objects(self, *, Bucket: str, Delete: dict, **kwargs) -> dict:
         if self.delete_error is not None:
             raise self.delete_error
         keys = [obj["Key"] for obj in Delete["Objects"]]
         self.deleted.extend(keys)
         for key in keys:
-            self.objects.pop(key, None)
+            self.objects.pop((Bucket, key), None)
         return {"Deleted": [{"Key": key} for key in keys]}
-
-    def delete_object(self, *, Bucket: str, Key: str) -> dict:
-        if self.delete_error is not None:
-            raise self.delete_error
-        self.deleted.append(Key)
-        self.objects.pop(Key, None)
-        return {}
 
 
 def client_error(code: str, status: int) -> ClientError:
@@ -110,190 +126,367 @@ def client_error(code: str, status: int) -> ClientError:
 
 
 def install_fake_r2(monkeypatch: pytest.MonkeyPatch, fake: FakeR2, **env_overrides: str) -> None:
-    env = {**R2_ENV, **env_overrides}
+    env = {**R2_ENV, "R2_ADDITIONAL": FILE_BACKUP_ENV, **env_overrides}
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(sync_testlog_to_r2, "_r2_client", lambda cfg: fake)
-    monkeypatch.setattr(sync_testlog_to_r2, "_backup_prefix_now", lambda: PREFIX)
+    monkeypatch.setattr(sync_testlog_to_r2, "_backup_timestamp_now", lambda: NOW_TS)
 
 
-def make_input() -> R2UploadInput:
-    return R2UploadInput(
-        base64_content=base64.b64encode(CONTENT).decode("ascii"),
-        file_name=FILE_NAME,
-        backup_prefix=PREFIX,
-    )
+class FakeGitHubFiles:
+    """Serves the GitHub contents API for many repo files, from memory."""
+
+    def __init__(
+        self,
+        files: dict[str, tuple[bytes, str]],
+        statuses: dict[str, int] | None = None,
+        network_error: bool = False,
+    ) -> None:
+        self.files = files
+        self.statuses = statuses or {}
+        self.network_error = network_error
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if self.network_error:
+            raise httpx.ConnectError("connection reset")
+        if request.method != "GET":
+            return httpx.Response(405, json={"message": "not handled"})
+        path = unquote(request.url.path).split("/contents/", 1)[-1]
+        if path in self.statuses:
+            return httpx.Response(self.statuses[path], json={"message": "fake error"})
+        if path not in self.files:
+            return httpx.Response(404, json={"message": "not found"})
+        content, sha = self.files[path]
+        return httpx.Response(
+            200,
+            json={
+                "sha": sha,
+                "content": base64.b64encode(content).decode("ascii"),
+                "encoding": "base64",
+            },
+        )
+
+    def client_factory(self, cfg: dict) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(self.handler),
+            base_url=cfg["base_url"],
+            timeout=15,
+        )
 
 
-async def test_upload_puts_workbook_under_timestamp_prefix(
+def install_fake_github_files(monkeypatch: pytest.MonkeyPatch, fake: FakeGitHubFiles) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    monkeypatch.setattr(update_github_log, "_github_async_client", fake.client_factory)
+
+
+def files_input() -> BackupFilesInput:
+    return BackupFilesInput(ts=NOW_TS)
+
+
+def skills_input() -> BackupSkillsInput:
+    return BackupSkillsInput(ts=NOW_TS)
+
+
+async def test_files_backed_up_under_timestamp_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake = FakeR2()
-    install_fake_r2(monkeypatch, fake)
+    fake_r2 = FakeR2()
+    install_fake_r2(monkeypatch, fake_r2)
+    install_fake_github_files(monkeypatch, FakeGitHubFiles(GITHUB_FILES))
 
-    result = await r2_upload_testlog(make_input())
+    result = await r2_backup_files(files_input())
 
-    assert result.synced is True
-    assert result.bucket == "docs"
-    assert result.key == f"{PREFIX}/{FILE_NAME}"
+    assert result.failed == []
+    assert [f.path for f in result.backed_up] == [WORKBOOK_PATH, README_PATH]
+    workbook, readme = result.backed_up
+    assert workbook.bucket == "docs"
+    assert workbook.key == f"{PREFIX}/files/{WORKBOOK_PATH}"
+    assert workbook.blob_sha == "blob-workbook"
+    assert workbook.size_bytes == len(WORKBOOK_CONTENT)
+    assert readme.key == f"{PREFIX}/files/{README_PATH}"
+    assert readme.blob_sha == "blob-readme"
+    assert readme.size_bytes == len(README_CONTENT)
+    puts = {p["Key"]: p for p in fake_r2.put_objects}
+    assert set(puts) == {f"{PREFIX}/files/{WORKBOOK_PATH}", f"{PREFIX}/files/{README_PATH}"}
+    assert puts[f"{PREFIX}/files/{WORKBOOK_PATH}"]["ContentType"] == XLSX_MEDIA_TYPE
+    assert puts[f"{PREFIX}/files/{README_PATH}"]["ContentType"] == "text/markdown"
+    assert puts[f"{PREFIX}/files/{WORKBOOK_PATH}"]["Body"] == WORKBOOK_CONTENT
+    for put in puts.values():
+        assert put["Bucket"] == "docs"
     assert "r2-access-key" not in str(result)
     assert "r2-secret-key" not in str(result)
-    assert len(fake.put_objects) == 1
-    put = fake.put_objects[0]
-    assert put["Bucket"] == "docs"
-    assert put["Key"] == f"{PREFIX}/{FILE_NAME}"
-    assert put["Body"] == CONTENT
-    assert put["ContentType"] == XLSX_MEDIA_TYPE
 
 
-async def test_backup_prefix_matches_bk_timestamp_format() -> None:
-    result = await r2_backup_prefix(sync_testlog_to_r2.BackupPrefixInput())
+async def test_backup_timestamp_matches_format() -> None:
+    result = await r2_backup_timestamp(BackupTimestampInput())
 
-    assert re.fullmatch(r"bk/\d{14}", result.prefix)
+    assert re.fullmatch(r"\d{14}", result.ts)
 
 
-async def test_custom_object_key_is_used_verbatim_without_prefix(
+async def test_content_type_falls_back_to_octet_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake = FakeR2()
-    install_fake_r2(monkeypatch, fake, R2_OBJECT_KEY="matrix/latest.xlsx")
+    fake_r2 = FakeR2()
+    env = json.dumps(
+        {
+            "file": {
+                "origin": "gitrepo",
+                "list": ["notes.txt"],
+                "destbucket": "docs",
+                "destfolder": "bk",
+                "destsubfolder": "files",
+            }
+        }
+    )
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
+    install_fake_github_files(monkeypatch, FakeGitHubFiles({"notes.txt": (b"hi", "blob-notes")}))
 
-    result = await r2_upload_testlog(make_input())
+    result = await r2_backup_files(files_input())
 
-    assert result.key == "matrix/latest.xlsx"
-    assert fake.put_objects[0]["Key"] == "matrix/latest.xlsx"
+    assert result.failed == []
+    assert fake_r2.put_objects[0]["ContentType"] == "application/octet-stream"
 
 
-async def test_missing_config_fails_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = FakeR2()
-    install_fake_r2(monkeypatch, fake)
+async def test_destfolder_sets_backup_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_r2 = FakeR2()
+    env = json.dumps({"file": {**FILE_SECTION, "destfolder": "backups"}})
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
+    install_fake_github_files(monkeypatch, FakeGitHubFiles(GITHUB_FILES))
+
+    result = await r2_backup_files(files_input())
+
+    assert result.failed == []
+    assert result.backed_up[0].key == f"backups/{NOW_TS}/files/{WORKBOOK_PATH}"
+
+
+async def test_file_defaults_root_bk_and_no_subfolder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_r2 = FakeR2()
+    env = json.dumps(
+        {
+            "file": {
+                "origin": "gitrepo",
+                "list": [WORKBOOK_PATH],
+                "destbucket": "docs",
+            }
+        }
+    )
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
+    install_fake_github_files(monkeypatch, FakeGitHubFiles(GITHUB_FILES))
+
+    result = await r2_backup_files(files_input())
+
+    assert result.failed == []
+    assert result.backed_up[0].key == f"{PREFIX}/{WORKBOOK_PATH}"
+
+
+async def test_file_section_absent_returns_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_r2 = FakeR2()
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=SKILL_BACKUP_ENV)
+
+    result = await r2_backup_files(files_input())
+
+    assert result.backed_up == []
+    assert result.failed == []
+    assert fake_r2.put_objects == []
+
+
+async def test_missing_r2_credentials_fail_non_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_r2 = FakeR2()
+    install_fake_r2(monkeypatch, fake_r2)
     monkeypatch.delenv("R2_SECRET_ACCESS_KEY")
 
     with pytest.raises(WorkflowError, match="r2_not_configured") as exc_info:
-        await r2_upload_testlog(make_input())
+        await r2_backup_files(files_input())
 
     assert exc_info.value.non_retryable is True
-    assert fake.put_objects == []
+    assert fake_r2.put_objects == []
+
+
+async def test_missing_r2_additional_is_non_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_fake_r2(monkeypatch, FakeR2())
+    monkeypatch.delenv("R2_ADDITIONAL")
+
+    with pytest.raises(WorkflowError, match="r2_not_configured") as exc_info:
+        await r2_backup_files(files_input())
+
+    assert exc_info.value.non_retryable is True
+
+
+async def test_no_backup_section_is_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_r2(monkeypatch, FakeR2(), R2_ADDITIONAL="{}")
+
+    with pytest.raises(WorkflowError, match="r2_not_configured") as exc_info:
+        await r2_backup_files(files_input())
+
+    assert exc_info.value.non_retryable is True
 
 
 async def test_non_https_endpoint_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_r2(monkeypatch, FakeR2(), R2_ENDPOINT_URL="http://insecure.example")
 
     with pytest.raises(WorkflowError, match="r2_endpoint_url_not_https") as exc_info:
-        await r2_upload_testlog(make_input())
+        await r2_backup_files(files_input())
 
     assert exc_info.value.non_retryable is True
 
 
-async def test_client_error_4xx_is_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = FakeR2(error=client_error("AccessDenied", 403))
-    install_fake_r2(monkeypatch, fake)
+async def test_missing_destbucket_is_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    env = json.dumps(
+        {"file": {"origin": "gitrepo", "list": [WORKBOOK_PATH], "destfolder": "bk"}}
+    )
+    install_fake_r2(monkeypatch, FakeR2(), R2_ADDITIONAL=env)
 
-    with pytest.raises(WorkflowError, match="r2_upload_failed:AccessDenied\\(403\\)") as exc_info:
-        await r2_upload_testlog(make_input())
+    with pytest.raises(WorkflowError, match="r2_backup_destbucket_not_configured:file") as exc_info:
+        await r2_backup_files(files_input())
 
     assert exc_info.value.non_retryable is True
 
 
-async def test_server_error_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = FakeR2(error=client_error("ServiceUnavailable", 503))
-    install_fake_r2(monkeypatch, fake)
-
-    with pytest.raises(WorkflowError, match="r2_upload_failed") as exc_info:
-        await r2_upload_testlog(make_input())
-
-    assert exc_info.value.non_retryable is False
-
-
-async def test_network_error_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = FakeR2(error=OSError("connection reset"))
-    install_fake_r2(monkeypatch, fake)
-
-    with pytest.raises(WorkflowError, match="r2_upload_failed:OSError") as exc_info:
-        await r2_upload_testlog(make_input())
-
-    assert exc_info.value.non_retryable is False
-
-
-async def start_and_run(temporal_env, input: dict) -> dict:
-    async with create_test_worker(
-        temporal_env,
-        workflows=[SyncTestLogToR2],
-        activities=[
-            read_testlog,
-            r2_backup_prefix,
-            r2_prune_backups,
-            r2_upload_testlog,
-            r2_backup_skills,
-        ],
-    ):
-        handle = await temporal_env.client.start_workflow(
-            "sync-testlog-to-r2",
-            input,
-            id="test-sync-testlog-to-r2",
-            task_queue="test-task-queue",
-            execution_timeout=WORKFLOW_EXECUTION_TIMEOUT,
-        )
-        return await asyncio.wait_for(handle.result(), timeout=CLIENT_TIMEOUT)
-
-
-async def test_sync_copies_served_workbook_to_r2(
-    temporal_env, monkeypatch: pytest.MonkeyPatch
+async def test_file_origin_unsupported_is_non_retryable(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    served_b64 = make_workbook_b64([[1, None, "old", None, None, 5]])
-    fake_github = FakeGitHub(served_b64)
-    install_fake_github(monkeypatch, fake_github)
-    install_fake_files(monkeypatch, FakeFilesAPI())
+    env = json.dumps({"file": {**FILE_SECTION, "origin": "aiskill"}})
+    install_fake_r2(monkeypatch, FakeR2(), R2_ADDITIONAL=env)
+
+    with pytest.raises(WorkflowError, match="r2_backup_origin_unsupported:aiskill") as exc_info:
+        await r2_backup_files(files_input())
+
+    assert exc_info.value.non_retryable is True
+
+
+async def test_file_list_invalid_is_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    env = json.dumps({"file": {**FILE_SECTION, "list": WORKBOOK_PATH}})
+    install_fake_r2(monkeypatch, FakeR2(), R2_ADDITIONAL=env)
+
+    with pytest.raises(WorkflowError, match="r2_backup_file_list_invalid") as exc_info:
+        await r2_backup_files(files_input())
+
+    assert exc_info.value.non_retryable is True
+
+
+async def test_invalid_backup_json_is_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_r2(monkeypatch, FakeR2(), R2_ADDITIONAL="{file:{origin:gitrepo}}")
+
+    with pytest.raises(WorkflowError, match="r2_additional_not_json") as exc_info:
+        await r2_backup_files(files_input())
+
+    assert exc_info.value.non_retryable is True
+
+
+async def test_backup_config_not_an_object_is_non_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_fake_r2(monkeypatch, FakeR2(), R2_ADDITIONAL='["file"]')
+
+    with pytest.raises(WorkflowError, match="r2_additional_not_an_object") as exc_info:
+        await r2_backup_files(files_input())
+
+    assert exc_info.value.non_retryable is True
+
+
+async def test_missing_file_is_recorded_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fake_r2 = FakeR2()
     install_fake_r2(monkeypatch, fake_r2)
-    monkeypatch.delenv("R2_ADDITIONAL", raising=False)
+    install_fake_github_files(
+        monkeypatch, FakeGitHubFiles({WORKBOOK_PATH: GITHUB_FILES[WORKBOOK_PATH]})
+    )
 
-    result = await start_and_run(temporal_env, {})
+    result = await r2_backup_files(files_input())
 
-    assert result["file_name"] == FILE_NAME
-    assert result["blob_sha"] == "blob-1"
-    assert result["size_bytes"] == len(base64.b64decode(served_b64))
-    assert result["r2_bucket"] == "docs"
-    assert result["r2_key"] == f"{PREFIX}/{FILE_NAME}"
-    assert result["r2_backup_prefix"] == PREFIX
-    assert result["skills_backed_up"] == []
-    assert result["skills_failed"] == []
-    assert result["pruned_folders"] == 0
-    assert result["pruned_objects"] == 0
-    assert result["prune_errors"] == []
-    assert "r2-secret-key" not in str(result)
-    assert len(fake_r2.put_objects) == 1
-    assert fake_r2.put_objects[0]["Body"] == base64.b64decode(served_b64)
-    assert fake_github.put_payloads == []  # read-only on GitHub
+    assert [f.path for f in result.backed_up] == [WORKBOOK_PATH]
+    assert result.failed == [f"{README_PATH}:not_found"]
+    assert [p["Key"] for p in fake_r2.put_objects] == [f"{PREFIX}/files/{WORKBOOK_PATH}"]
 
 
-async def test_sync_fails_when_r2_upload_fails(
-    temporal_env, monkeypatch: pytest.MonkeyPatch
+async def test_github_http_error_is_recorded_per_file(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake_github = FakeGitHub(make_workbook_b64([[1, None, "old", None, None, 5]]))
-    install_fake_github(monkeypatch, fake_github)
-    install_fake_files(monkeypatch, FakeFilesAPI())
-    install_fake_r2(monkeypatch, FakeR2(error=client_error("AccessDenied", 403)))
-    monkeypatch.delenv("R2_ADDITIONAL", raising=False)
+    fake_r2 = FakeR2()
+    install_fake_r2(monkeypatch, fake_r2)
+    install_fake_github_files(
+        monkeypatch, FakeGitHubFiles(GITHUB_FILES, statuses={README_PATH: 500})
+    )
 
-    with pytest.raises(Exception) as exc_info:
-        await start_and_run(temporal_env, {})
+    result = await r2_backup_files(files_input())
 
-    assert "r2_upload_failed:AccessDenied(403)" in error_text(exc_info.value)
-    assert fake_github.put_payloads == []
+    assert [f.path for f in result.backed_up] == [WORKBOOK_PATH]
+    assert result.failed == [f"{README_PATH}:github_http_500"]
 
 
-BACKUP_ENV = json.dumps(
-    {
-        "skill": {
-            "origin": "aiskill",
-            "list": ["update-github-log", "sync-testlog-to-r2"],
-            "destbucket": "docs",
-            "destfolder": "bk",
-            "destsubfolder": "skill",
-        }
-    }
+async def test_github_network_error_is_recorded_per_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_r2 = FakeR2()
+    install_fake_r2(monkeypatch, fake_r2)
+    install_fake_github_files(monkeypatch, FakeGitHubFiles(GITHUB_FILES, network_error=True))
+
+    result = await r2_backup_files(files_input())
+
+    assert result.backed_up == []
+    assert result.failed == [
+        f"{WORKBOOK_PATH}:github_api_unavailable",
+        f"{README_PATH}:github_api_unavailable",
+    ]
+    assert fake_r2.put_objects == []
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(401, "github_token_invalid_or_expired"), (403, "github_forbidden_check_token_scopes")],
 )
+async def test_github_auth_error_fails_non_retryable(
+    monkeypatch: pytest.MonkeyPatch, status: int, code: str
+) -> None:
+    install_fake_r2(monkeypatch, FakeR2())
+    install_fake_github_files(
+        monkeypatch, FakeGitHubFiles(GITHUB_FILES, statuses={WORKBOOK_PATH: status})
+    )
+
+    with pytest.raises(WorkflowError, match=code) as exc_info:
+        await r2_backup_files(files_input())
+
+    assert exc_info.value.non_retryable is True
+
+
+async def test_r2_client_error_is_recorded_per_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_r2 = FakeR2(error=client_error("AccessDenied", 403))
+    install_fake_r2(monkeypatch, fake_r2)
+    install_fake_github_files(monkeypatch, FakeGitHubFiles(GITHUB_FILES))
+
+    result = await r2_backup_files(files_input())
+
+    assert result.backed_up == []
+    assert result.failed == [
+        f"{WORKBOOK_PATH}:r2_upload_failed:AccessDenied(403)",
+        f"{README_PATH}:r2_upload_failed:AccessDenied(403)",
+    ]
+
+
+async def test_r2_server_error_is_recorded_per_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_r2 = FakeR2(error=client_error("ServiceUnavailable", 503))
+    install_fake_r2(monkeypatch, fake_r2)
+    install_fake_github_files(monkeypatch, FakeGitHubFiles(GITHUB_FILES))
+
+    result = await r2_backup_files(files_input())
+
+    assert result.backed_up == []
+    assert result.failed == [
+        f"{WORKBOOK_PATH}:r2_upload_failed:ServiceUnavailable(503)",
+        f"{README_PATH}:r2_upload_failed:ServiceUnavailable(503)",
+    ]
+
 
 SKILLS = {
     "update-github-log": {"body": "# Skill: update-github-log\n\nLog tests.", "version": 38},
@@ -316,7 +509,6 @@ class FakeSkillsAPI:
 
         class _Skills:
             async def list_async(self, *, page_size=None, page_token=None, **kwargs):
-                # Mimic the SDK's pagination wrapper: SkillsListResponse(result=<page>, next=<callable>)
                 entries = [
                     SimpleNamespace(
                         id=f"id-{name}",
@@ -366,11 +558,10 @@ def install_fake_skills(monkeypatch: pytest.MonkeyPatch, fake: FakeSkillsAPI) ->
     monkeypatch.setenv("FILES_API_KEY", "files-key")
 
 
-async def test_no_backup_config_returns_empty(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_fake_r2(monkeypatch, FakeR2())
-    monkeypatch.delenv("R2_ADDITIONAL", raising=False)
+async def test_no_skill_section_returns_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_r2(monkeypatch, FakeR2(), R2_ADDITIONAL=FILE_BACKUP_ENV)
 
-    result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput(backup_prefix=PREFIX))
+    result = await r2_backup_skills(skills_input())
 
     assert result.backed_up == []
     assert result.failed == []
@@ -378,11 +569,10 @@ async def test_no_backup_config_returns_empty(monkeypatch: pytest.MonkeyPatch) -
 
 async def test_backs_up_configured_skills(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_r2 = FakeR2()
-    install_fake_r2(monkeypatch, fake_r2)
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=SKILL_BACKUP_ENV)
     install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
-    monkeypatch.setenv("R2_ADDITIONAL", BACKUP_ENV)
 
-    result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput(backup_prefix=PREFIX))
+    result = await r2_backup_skills(skills_input())
 
     assert result.backed_up == ["update-github-log", "sync-testlog-to-r2"]
     assert result.failed == []
@@ -393,7 +583,7 @@ async def test_backs_up_configured_skills(monkeypatch: pytest.MonkeyPatch) -> No
         f"{PREFIX}/skill/sync-testlog-to-r2/assets/scripts/run.sh",
     }
     for put in puts.values():
-        assert put["Bucket"] == "docs"  # destbucket from R2_ADDITIONAL
+        assert put["Bucket"] == "docs"
     md = puts[f"{PREFIX}/skill/update-github-log.md"]
     assert md["ContentType"] == "text/markdown"
     body = md["Body"].decode("utf-8")
@@ -405,117 +595,101 @@ async def test_backs_up_configured_skills(monkeypatch: pytest.MonkeyPatch) -> No
     assert "files-key" not in str(result)
 
 
-async def test_destbucket_falls_back_to_r2_bucket(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_skill_destbucket_and_root_override(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_r2 = FakeR2()
-    install_fake_r2(monkeypatch, fake_r2)
-    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
-    monkeypatch.setenv(
-        "R2_ADDITIONAL",
-        json.dumps({"skill": {"origin": "aiskill", "list": ["update-github-log"]}}),
+    env = json.dumps(
+        {"skill": {**SKILL_SECTION, "destbucket": "other", "destfolder": "backups"}}
     )
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
+    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
 
-    result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput(backup_prefix=PREFIX))
+    result = await r2_backup_skills(skills_input())
 
-    assert result.backed_up == ["update-github-log"]
-    assert fake_r2.put_objects[0]["Bucket"] == "docs"  # R2_BUCKET_NAME fallback
-    assert fake_r2.put_objects[0]["Key"] == f"{PREFIX}/skills/update-github-log.md"  # default folder
+    assert result.failed == []
+    puts = {p["Key"]: p for p in fake_r2.put_objects}
+    assert f"backups/{NOW_TS}/skill/update-github-log.md" in puts
+    for put in puts.values():
+        assert put["Bucket"] == "other"
 
 
-async def test_legacy_destfolder_used_when_no_destsubfolder(
+async def test_skill_defaults_root_bk_and_subfolder_skills(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_r2 = FakeR2()
-    install_fake_r2(monkeypatch, fake_r2)
-    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
-    monkeypatch.setenv(
-        "R2_ADDITIONAL",
-        json.dumps(
-            {
-                "skill": {
-                    "origin": "aiskill",
-                    "list": ["update-github-log"],
-                    "destbucket": "docs",
-                    "destfolder": "skill",
-                }
+    env = json.dumps(
+        {
+            "skill": {
+                "origin": "aiskill",
+                "list": ["update-github-log"],
+                "destbucket": "docs",
             }
-        ),
+        }
     )
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
+    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
 
-    result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput(backup_prefix=PREFIX))
+    result = await r2_backup_skills(skills_input())
 
     assert result.backed_up == ["update-github-log"]
-    assert result.failed == []
-    assert [p["Key"] for p in fake_r2.put_objects] == [f"{PREFIX}/skill/update-github-log.md"]
+    assert fake_r2.put_objects[0]["Key"] == f"{PREFIX}/skills/update-github-log.md"
 
 
-async def test_invalid_backup_json_is_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_fake_r2(monkeypatch, FakeR2())
-    monkeypatch.setenv("R2_ADDITIONAL", "{skill:{origin:aiskill}}")
+async def test_missing_skill_destbucket_is_non_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = json.dumps({"skill": {"origin": "aiskill", "list": ["update-github-log"]}})
+    install_fake_r2(monkeypatch, FakeR2(), R2_ADDITIONAL=env)
 
-    with pytest.raises(WorkflowError, match="r2_additional_not_json") as exc_info:
-        await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput(backup_prefix=PREFIX))
+    with pytest.raises(
+        WorkflowError, match="r2_backup_destbucket_not_configured:skill"
+    ) as exc_info:
+        await r2_backup_skills(skills_input())
 
     assert exc_info.value.non_retryable is True
 
 
 async def test_unsupported_origin_is_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_fake_r2(monkeypatch, FakeR2())
-    monkeypatch.setenv(
-        "R2_ADDITIONAL",
-        json.dumps({"skill": {"origin": "github", "list": ["update-github-log"]}}),
-    )
+    env = json.dumps({"skill": {**SKILL_SECTION, "origin": "github"}})
+    install_fake_r2(monkeypatch, FakeR2(), R2_ADDITIONAL=env)
 
     with pytest.raises(WorkflowError, match="r2_backup_origin_unsupported:github") as exc_info:
-        await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput(backup_prefix=PREFIX))
+        await r2_backup_skills(skills_input())
 
     assert exc_info.value.non_retryable is True
 
 
 async def test_invalid_skill_list_is_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_fake_r2(monkeypatch, FakeR2())
-    monkeypatch.setenv(
-        "R2_ADDITIONAL",
-        json.dumps({"skill": {"origin": "aiskill", "list": "update-github-log"}}),
-    )
+    env = json.dumps({"skill": {**SKILL_SECTION, "list": "update-github-log"}})
+    install_fake_r2(monkeypatch, FakeR2(), R2_ADDITIONAL=env)
 
     with pytest.raises(WorkflowError, match="r2_backup_skill_list_invalid") as exc_info:
-        await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput(backup_prefix=PREFIX))
+        await r2_backup_skills(skills_input())
 
     assert exc_info.value.non_retryable is True
 
 
 async def test_unknown_skill_is_recorded_as_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_r2 = FakeR2()
-    install_fake_r2(monkeypatch, fake_r2)
-    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
-    monkeypatch.setenv(
-        "R2_ADDITIONAL",
-        json.dumps(
-            {
-                "skill": {
-                    "origin": "aiskill",
-                    "list": ["update-github-log", "no-such-skill"],
-                    "destbucket": "docs",
-                    "destfolder": "bk",
-                    "destsubfolder": "skill",
-                }
-            }
-        ),
+    env = json.dumps(
+        {"skill": {**SKILL_SECTION, "list": ["update-github-log", "no-such-skill"]}}
     )
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
+    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
 
-    result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput(backup_prefix=PREFIX))
+    result = await r2_backup_skills(skills_input())
 
     assert result.backed_up == ["update-github-log"]
     assert result.failed == ["no-such-skill:not_found"]
     assert [p["Key"] for p in fake_r2.put_objects] == [f"{PREFIX}/skill/update-github-log.md"]
 
 
-async def test_skill_fetch_failure_is_recorded_not_raised(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_fake_r2(monkeypatch, FakeR2())
+async def test_skill_fetch_failure_is_recorded_not_raised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_fake_r2(monkeypatch, FakeR2(), R2_ADDITIONAL=SKILL_BACKUP_ENV)
     install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS, fail={"sync-testlog-to-r2"}))
-    monkeypatch.setenv("R2_ADDITIONAL", BACKUP_ENV)
 
-    result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput(backup_prefix=PREFIX))
+    result = await r2_backup_skills(skills_input())
 
     assert result.backed_up == ["update-github-log"]
     assert result.failed == ["sync-testlog-to-r2:RuntimeError"]
@@ -525,52 +699,35 @@ async def test_skill_without_definition_is_recorded_not_crashing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_r2 = FakeR2()
-    install_fake_r2(monkeypatch, fake_r2)
+    env = json.dumps(
+        {
+            "skill": {
+                "origin": "aiskill",
+                "list": ["update-github-log"],
+                "destbucket": "docs",
+            }
+        }
+    )
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
     install_fake_skills(
         monkeypatch,
         FakeSkillsAPI({"update-github-log": {"no_definition": True, "version": 38}}),
     )
-    monkeypatch.setenv(
-        "R2_ADDITIONAL",
-        json.dumps({"skill": {"origin": "aiskill", "list": ["update-github-log"]}}),
-    )
 
-    result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput(backup_prefix=PREFIX))
+    result = await r2_backup_skills(skills_input())
 
     assert result.backed_up == []
-    assert result.failed == ["update-github-log:no_definition"]  # no AttributeError
+    assert result.failed == ["update-github-log:no_definition"]
     assert fake_r2.put_objects == []
 
 
-async def test_sync_result_includes_skills_backup(
-    temporal_env, monkeypatch: pytest.MonkeyPatch
+def seed_backup_folders(
+    fake: FakeR2, folders: list[str], bucket: str = "docs", root: str = ROOT
 ) -> None:
-    served_b64 = make_workbook_b64([[1, None, "old", None, None, 5]])
-    fake_github = FakeGitHub(served_b64)
-    install_fake_github(monkeypatch, fake_github)
-    install_fake_files(monkeypatch, FakeFilesAPI())
-    fake_r2 = FakeR2()
-    install_fake_r2(monkeypatch, fake_r2)
-    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
-    monkeypatch.setenv("R2_ADDITIONAL", BACKUP_ENV)
-
-    result = await start_and_run(temporal_env, {})
-
-    assert result["r2_key"] == f"{PREFIX}/{FILE_NAME}"
-    assert result["r2_backup_prefix"] == PREFIX
-    assert result["skills_backed_up"] == ["update-github-log", "sync-testlog-to-r2"]
-    assert result["skills_failed"] == []
-    keys = {p["Key"] for p in fake_r2.put_objects}
-    assert f"{PREFIX}/{FILE_NAME}" in keys
-    assert f"{PREFIX}/skill/update-github-log.md" in keys
-    assert all(key.startswith(f"{PREFIX}/") for key in keys)  # one prefix per run
-
-
-def seed_backup_folders(fake: FakeR2, folders: list[str]) -> None:
-    """Seed two objects per ``bk/<ts>/`` folder into the fake bucket."""
+    """Seed two objects per ``<root>/<ts>/`` folder into the fake bucket."""
     for ts in folders:
-        fake.objects[f"bk/{ts}/Response Repository Matrix.xlsx"] = b"old-xlsx"
-        fake.objects[f"bk/{ts}/skill/some-skill.md"] = b"old-md"
+        fake.objects[(bucket, f"{root}/{ts}/{WORKBOOK_PATH}")] = b"old-xlsx"
+        fake.objects[(bucket, f"{root}/{ts}/skill/some-skill.md")] = b"old-md"
 
 
 async def test_prune_deletes_over_one_year_and_keeps_monthly_snapshots(
@@ -588,17 +745,19 @@ async def test_prune_deletes_over_one_year_and_keeps_monthly_snapshots(
         "20261209000000",  # < 1 week -> kept
         NOW_TS,  # the current run -> kept
     ]
-    fake.objects["bk/not-a-timestamp/file.txt"] = b"keep-me"  # non-ts segment untouched
+    fake.objects[("docs", "bk/not-a-timestamp/file.txt")] = b"keep-me"
     seed_backup_folders(fake, folders)
 
-    result = await r2_prune_backups(
-        sync_testlog_to_r2.PruneBackupsInput(now_ts=NOW_TS)
-    )
+    result = await r2_prune_backups(PruneBackupsInput(now_ts=NOW_TS))
 
-    assert sorted(result.deleted_folders) == ["20251201120000", "20261101120000", "20261201120000"]
+    assert sorted(result.deleted_folders) == [
+        "bk/20251201120000",
+        "bk/20261101120000",
+        "bk/20261201120000",
+    ]
     assert result.deleted_objects == 3 * 2
     assert result.errors == []
-    remaining = sorted(fake.objects)
+    remaining = sorted(key for (_, key) in fake.objects)
     assert remaining == [
         "bk/20251212221500/Response Repository Matrix.xlsx",
         "bk/20251212221500/skill/some-skill.md",
@@ -619,18 +778,42 @@ async def test_prune_keeps_newest_folder_of_each_previous_month_within_one_year(
 ) -> None:
     fake = FakeR2()
     install_fake_r2(monkeypatch, fake)
-    # three folders in month 202610, all between 1 week and 1 year old
     seed_backup_folders(fake, ["20261005120000", "20261015120000", "20261025120000"])
 
-    result = await r2_prune_backups(
-        sync_testlog_to_r2.PruneBackupsInput(now_ts=NOW_TS)
-    )
+    result = await r2_prune_backups(PruneBackupsInput(now_ts=NOW_TS))
 
-    assert result.deleted_folders == ["20261005120000", "20261015120000"]
+    assert result.deleted_folders == ["bk/20261005120000", "bk/20261015120000"]
     assert fake.objects == {
-        "bk/20261025120000/Response Repository Matrix.xlsx": b"old-xlsx",
-        "bk/20261025120000/skill/some-skill.md": b"old-md",
+        ("docs", f"bk/20261025120000/{WORKBOOK_PATH}"): b"old-xlsx",
+        ("docs", "bk/20261025120000/skill/some-skill.md"): b"old-md",
     }
+
+
+async def test_prune_covers_distinct_roots_and_buckets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeR2()
+    env = json.dumps(
+        {
+            "file": {"origin": "gitrepo", "list": [], "destbucket": "docs", "destfolder": "bk"},
+            "skill": {
+                "origin": "aiskill",
+                "list": [],
+                "destbucket": "other",
+                "destfolder": "backups",
+            },
+        }
+    )
+    install_fake_r2(monkeypatch, fake, R2_ADDITIONAL=env)
+    fake.objects[("docs", "bk/20200101000000/a.txt")] = b"a"
+    fake.objects[("other", "backups/20200101000000/b.txt")] = b"b"
+
+    result = await r2_prune_backups(PruneBackupsInput(now_ts=NOW_TS))
+
+    assert sorted(result.deleted_folders) == ["backups/20200101000000", "bk/20200101000000"]
+    assert result.deleted_objects == 2
+    assert result.errors == []
+    assert fake.objects == {}
 
 
 async def test_prune_list_failure_is_reported_not_raised(
@@ -641,14 +824,12 @@ async def test_prune_list_failure_is_reported_not_raised(
     fake.list_error = client_error("AccessDenied", 403)
     seed_backup_folders(fake, ["20200101000000"])
 
-    result = await r2_prune_backups(
-        sync_testlog_to_r2.PruneBackupsInput(now_ts=NOW_TS)
-    )
+    result = await r2_prune_backups(PruneBackupsInput(now_ts=NOW_TS))
 
     assert result.deleted_folders == []
     assert result.deleted_objects == 0
     assert len(result.errors) == 1
-    assert result.errors[0].startswith("list:AccessDenied(403)")
+    assert result.errors[0].startswith("list:bk:AccessDenied(403)")
     assert fake.deleted == []
 
 
@@ -660,47 +841,122 @@ async def test_prune_delete_failure_is_reported_not_raised(
     fake.delete_error = client_error("ServiceUnavailable", 503)
     seed_backup_folders(fake, ["20200101000000"])
 
-    result = await r2_prune_backups(
-        sync_testlog_to_r2.PruneBackupsInput(now_ts=NOW_TS)
-    )
+    result = await r2_prune_backups(PruneBackupsInput(now_ts=NOW_TS))
 
     assert result.deleted_folders == []
     assert result.deleted_objects == 0
     assert len(result.errors) == 1
-    assert result.errors[0].startswith("delete:20200101000000:ServiceUnavailable(503)")
-    assert len(fake.deleted) == 0  # nothing actually deleted
+    assert result.errors[0].startswith("delete:bk/20200101000000:ServiceUnavailable(503)")
+    assert len(fake.deleted) == 0
 
 
 async def test_prune_missing_config_is_non_retryable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     install_fake_r2(monkeypatch, FakeR2())
-    monkeypatch.delenv("R2_BUCKET_NAME")
+    monkeypatch.delenv("R2_ACCESS_KEY_ID")
 
     with pytest.raises(WorkflowError, match="r2_not_configured") as exc_info:
-        await r2_prune_backups(sync_testlog_to_r2.PruneBackupsInput(now_ts=NOW_TS))
+        await r2_prune_backups(PruneBackupsInput(now_ts=NOW_TS))
 
     assert exc_info.value.non_retryable is True
+
+
+async def start_and_run(temporal_env, input: dict) -> dict:
+    async with create_test_worker(
+        temporal_env,
+        workflows=[SyncTestLogToR2],
+        activities=[
+            r2_backup_timestamp,
+            r2_prune_backups,
+            r2_backup_files,
+            r2_backup_skills,
+        ],
+    ):
+        handle = await temporal_env.client.start_workflow(
+            "sync-testlog-to-r2",
+            input,
+            id="test-sync-testlog-to-r2",
+            task_queue="test-task-queue",
+            execution_timeout=WORKFLOW_EXECUTION_TIMEOUT,
+        )
+        return await asyncio.wait_for(handle.result(), timeout=CLIENT_TIMEOUT)
+
+
+async def test_sync_backs_up_configured_files_and_skills(
+    temporal_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_r2 = FakeR2()
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=BACKUP_ENV)
+    install_fake_github_files(monkeypatch, FakeGitHubFiles(GITHUB_FILES))
+    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
+
+    result = await start_and_run(temporal_env, {})
+
+    assert result["backup_ts"] == NOW_TS
+    assert [f["path"] for f in result["files_backed_up"]] == [WORKBOOK_PATH, README_PATH]
+    assert result["files_backed_up"][0]["key"] == f"{PREFIX}/files/{WORKBOOK_PATH}"
+    assert result["files_backed_up"][0]["bucket"] == "docs"
+    assert result["files_backed_up"][0]["blob_sha"] == "blob-workbook"
+    assert result["files_failed"] == []
+    assert result["skills_backed_up"] == ["update-github-log", "sync-testlog-to-r2"]
+    assert result["skills_failed"] == []
+    assert result["pruned_folders"] == 0
+    assert result["pruned_objects"] == 0
+    assert result["prune_errors"] == []
+    keys = {p["Key"] for p in fake_r2.put_objects}
+    assert f"{PREFIX}/files/{WORKBOOK_PATH}" in keys
+    assert f"{PREFIX}/files/{README_PATH}" in keys
+    assert f"{PREFIX}/skill/update-github-log.md" in keys
+    assert all(key.startswith(f"{PREFIX}/") for key in keys)
+    assert "r2-secret-key" not in str(result)
+    assert "test-token" not in str(result)
+
+
+async def test_sync_reports_file_failures(temporal_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_r2 = FakeR2()
+    install_fake_r2(monkeypatch, fake_r2)
+    install_fake_github_files(
+        monkeypatch, FakeGitHubFiles({WORKBOOK_PATH: GITHUB_FILES[WORKBOOK_PATH]})
+    )
+
+    result = await start_and_run(temporal_env, {})
+
+    assert [f["path"] for f in result["files_backed_up"]] == [WORKBOOK_PATH]
+    assert result["files_failed"] == [f"{README_PATH}:not_found"]
+    assert result["skills_backed_up"] == []
+
+
+async def test_sync_r2_failure_is_recorded_not_raised(
+    temporal_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_r2 = FakeR2(error=client_error("AccessDenied", 403))
+    install_fake_r2(monkeypatch, fake_r2)
+    install_fake_github_files(monkeypatch, FakeGitHubFiles(GITHUB_FILES))
+
+    result = await start_and_run(temporal_env, {})
+
+    assert result["files_backed_up"] == []
+    assert result["files_failed"] == [
+        f"{WORKBOOK_PATH}:r2_upload_failed:AccessDenied(403)",
+        f"{README_PATH}:r2_upload_failed:AccessDenied(403)",
+    ]
 
 
 async def test_sync_prunes_old_backups_before_uploading(
     temporal_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    served_b64 = make_workbook_b64([[1, None, "old", None, None, 5]])
-    fake_github = FakeGitHub(served_b64)
-    install_fake_github(monkeypatch, fake_github)
-    install_fake_files(monkeypatch, FakeFilesAPI())
     fake_r2 = FakeR2()
     install_fake_r2(monkeypatch, fake_r2)
-    monkeypatch.delenv("R2_ADDITIONAL", raising=False)
-    fake_r2.objects["bk/20200101000000/Response Repository Matrix.xlsx"] = b"ancient"
-    fake_r2.objects[f"bk/{NOW_TS}/keep.txt"] = b"current-run"
+    install_fake_github_files(monkeypatch, FakeGitHubFiles(GITHUB_FILES))
+    fake_r2.objects[("docs", f"bk/20200101000000/{WORKBOOK_PATH}")] = b"ancient"
+    fake_r2.objects[("docs", f"bk/{NOW_TS}/keep.txt")] = b"current-run"
 
     result = await start_and_run(temporal_env, {})
 
     assert result["pruned_folders"] == 1
     assert result["pruned_objects"] == 1
     assert result["prune_errors"] == []
-    assert fake_r2.deleted == ["bk/20200101000000/Response Repository Matrix.xlsx"]
-    assert f"bk/{NOW_TS}/keep.txt" in fake_r2.objects  # current run folder never pruned
-    assert result["r2_key"] == f"{PREFIX}/{FILE_NAME}"
+    assert fake_r2.deleted == [f"bk/20200101000000/{WORKBOOK_PATH}"]
+    assert ("docs", f"bk/{NOW_TS}/keep.txt") in fake_r2.objects
+    assert [f["path"] for f in result["files_backed_up"]] == [WORKBOOK_PATH, README_PATH]
