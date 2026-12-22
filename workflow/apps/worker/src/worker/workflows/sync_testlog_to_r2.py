@@ -2,9 +2,10 @@
 
 Standalone sibling of ``download-testlog``: every run copies each file listed in the
 ``file`` section of ``R2_ADDITIONAL`` from the GitHub repository (same workspace
-credential and rate limit as ``update-github-log``, reused via import) and each skill
-listed in the ``skill`` section to R2, so the buckets always hold the last committed
-versions. The run is independent of ``update-github-log``: start it on demand (or on
+credential and rate limit as ``update-github-log``, reused via import), each skill
+listed in the ``skill`` section, and each environment variable listed in the
+``envvar``/``envvarnodisplay`` sections to R2, so the buckets always hold the last
+committed versions. The run is independent of ``update-github-log``: start it on demand (or on
 a schedule) whenever the R2 copies should be refreshed.
 
 Configuration is worker env, read inside activities only (deterministic workflow):
@@ -16,24 +17,33 @@ addressing), ``GITHUB_TOKEN``/``GITHUB_LOG_*`` for the GitHub reads, and
     {"file":  {"origin": "gitrepo", "list": ["<repo path>", ...],
                "destbucket": "...", "destfolder": "bk", "destsubfolder": "files"},
      "skill": {"origin": "aiskill", "list": ["<skill name>", ...],
-               "destbucket": "...", "destfolder": "bk", "destsubfolder": "skill"}}
+               "destbucket": "...", "destfolder": "bk", "destsubfolder": "skill"},
+     "envvar": {"origin": "mistral workflows", "list": ["<env var>", ...],
+               "destbucket": "...", "destfolder": "bk", "destsubfolder": "env"},
+     "envvarnodisplay": {"origin": "mistral workflows", "list": ["<secret>", ...],
+               "destbucket": "...", "destfolder": "bk", "destsubfolder": "env"}}
 
-Each section is optional; ``destbucket`` is required per section, so file and skill
-backups are independent and may target different buckets and roots. ``destfolder``
-is the backup root (default ``bk``) and ``destsubfolder`` the folder inside the
-run's timestamped folder (default none for files, ``skills`` for skills). Every run
+Each section is optional; ``destbucket`` is required per section, so the backups are
+independent and may target different buckets and roots. ``destfolder`` is the backup
+root (default ``bk``) and ``destsubfolder`` the folder inside the run's timestamped
+folder (default none for files, ``skills`` for skills, ``env`` for env vars).
+Duplicate list entries are backed up once (first occurrence wins), per section.
+Unknown sections are ignored. Every run
 writes under ``<destfolder>/<ts>``, where ``<ts>`` is the 14-digit UTC timestamp
 ``YYYYMMDDHHMISS`` minted once per run: files land at
-``<destfolder>/<ts>/<destsubfolder>/<path>`` and skills at
-``<destfolder>/<ts>/<destsubfolder>/<name>.md`` (plus ``.../assets/``), so each run
-keeps its own backup folder instead of overwriting the previous one. Every run also
-prunes each configured root (see ``r2_prune_backups``): folders older than 1 year
-are deleted, folders older than 1 week survive only as the newest folder of their
-calendar month, and newer folders are all kept. File and skill backups are
-best-effort per item: a missing or failing file/skill is recorded in
-``files_failed``/``skills_failed`` and does not fail the run; configuration errors
-and GitHub auth errors are non-retryable. Credentials never appear in results or
-logs.
+``<destfolder>/<ts>/<destsubfolder>/<path>``, skills at
+``<destfolder>/<ts>/<destsubfolder>/<name>.md`` (plus ``.../assets/``), and environment
+variables at ``<destfolder>/<ts>/<destsubfolder>/<VARIABLE>`` — full value for
+``envvar``, last 3 characters for ``envvarnodisplay``; a missing variable yields
+``Not found`` and an empty one ``empty`` (full markers, also for secrets), and JSON
+object/array values are pretty-printed. Each run keeps its own backup folder instead
+of overwriting the previous one. Every run also prunes each configured root (see
+``r2_prune_backups``): folders older than 1 year are deleted, folders older than 1
+week survive only as the newest folder of their calendar month, and newer folders
+are all kept. File, env var and skill backups are best-effort per item: a missing or
+failing item is recorded in ``files_failed``/``envvars_failed``/``skills_failed``
+and does not fail the run; configuration errors and GitHub auth errors are
+non-retryable. Credentials and variable contents never appear in results or logs.
 
 Run shape (deterministic workflow, side effects in activities)::
 
@@ -45,6 +55,10 @@ Run shape (deterministic workflow, side effects in activities)::
     r2_backup_files      GET each ``file.list`` path from GitHub and put_object it to
                          ``<destfolder>/<ts>/<destsubfolder>/<path>`` in
                          ``file.destbucket`` (per-file failures recorded)
+    r2_backup_envvars    write each ``envvar``/``envvarnodisplay`` variable as one
+                         object at ``<destfolder>/<ts>/<destsubfolder>/<VARIABLE>``
+                         in the section's ``destbucket`` (per-variable failures
+                         recorded)
     r2_backup_skills     back each ``skill.list`` skill up as
                          ``<destfolder>/<ts>/<destsubfolder>/<name>.md`` (SKILL.md
                          form, restorable via ``write_skill``) in ``skill.destbucket``
@@ -77,10 +91,21 @@ class BackedUpFile(BaseModel):
     size_bytes: int
 
 
+class BackedUpEnvVar(BaseModel):
+    """One environment variable written to R2; ``note`` flags empty/missing values."""
+
+    name: str
+    bucket: str
+    key: str
+    note: str = ""
+
+
 class SyncTestLogToR2Output(BaseModel):
     backup_ts: str
     files_backed_up: list[BackedUpFile] = []
     files_failed: list[str] = []
+    envvars_backed_up: list[BackedUpEnvVar] = []
+    envvars_failed: list[str] = []
     skills_backed_up: list[str] = []
     skills_failed: list[str] = []
     pruned_folders: int = 0
@@ -182,15 +207,24 @@ def _backup_section(
     root = str(section_cfg.get("destfolder") or "bk").strip("/") or "bk"
     subfolder = str(section_cfg.get("destsubfolder") or default_subfolder).strip("/")
     return BackupSection(
-        names=[name.strip() for name in names],
+        names=list(dict.fromkeys(name.strip() for name in names)),
         bucket=bucket.strip(),
         root=root,
         subfolder=subfolder,
     )
 
 
-def _backup_config() -> tuple[BackupSection | None, BackupSection | None]:
-    """Parse ``R2_ADDITIONAL`` into ``(file_section, skill_section)``.
+class BackupConfig(BaseModel):
+    """The parsed ``R2_ADDITIONAL`` sections; unknown sections are ignored."""
+
+    file: BackupSection | None = None
+    skill: BackupSection | None = None
+    envvar: BackupSection | None = None
+    envvarnodisplay: BackupSection | None = None
+
+
+def _backup_config() -> BackupConfig:
+    """Parse ``R2_ADDITIONAL`` into its backup sections.
 
     The env var is required: it is the only source of backup destinations. Each
     section is optional, but at least one must be present. Malformed values are
@@ -209,14 +243,19 @@ def _backup_config() -> tuple[BackupSection | None, BackupSection | None]:
         raise workflows.WorkflowError("r2_additional_not_json", non_retryable=True) from None
     if not isinstance(data, dict):
         raise workflows.WorkflowError("r2_additional_not_an_object", non_retryable=True)
-    file_section = _backup_section(data, "file", "gitrepo", "")
-    skill_section = _backup_section(data, "skill", "aiskill", "skills")
-    if file_section is None and skill_section is None:
+    config = BackupConfig(
+        file=_backup_section(data, "file", "gitrepo", ""),
+        skill=_backup_section(data, "skill", "aiskill", "skills"),
+        envvar=_backup_section(data, "envvar", "mistral workflows", "env"),
+        envvarnodisplay=_backup_section(data, "envvarnodisplay", "mistral workflows", "env"),
+    )
+    sections = (config.file, config.skill, config.envvar, config.envvarnodisplay)
+    if all(section is None for section in sections):
         raise workflows.WorkflowError(
-            "r2_not_configured:no file or skill section in R2_ADDITIONAL",
+            "r2_not_configured:no backup section in R2_ADDITIONAL",
             non_retryable=True,
         )
-    return file_section, skill_section
+    return config
 
 
 def _backup_key(section: BackupSection, ts: str, name: str) -> str:
@@ -339,11 +378,11 @@ async def r2_prune_backups(params: PruneBackupsInput) -> PruneBackupsResult:
 
     logger = structlog.get_logger("workflows.r2_prune_backups")
     cfg = _r2_config()
-    file_section, skill_section = _backup_config()
+    config = _backup_config()
     targets = sorted(
         {
             (section.root, section.bucket)
-            for section in (file_section, skill_section)
+            for section in (config.file, config.skill, config.envvar, config.envvarnodisplay)
             if section is not None
         }
     )
@@ -488,7 +527,7 @@ async def r2_backup_files(params: BackupFilesInput) -> BackupFilesResult:
 
     logger = structlog.get_logger("workflows.r2_backup_files")
     cfg = _r2_config()
-    file_section, _ = _backup_config()
+    file_section = _backup_config().file
     if file_section is None:
         return BackupFilesResult()
     github = update_github_log._github_config()
@@ -525,6 +564,104 @@ async def r2_backup_files(params: BackupFilesInput) -> BackupFilesResult:
         )
         logger.info("r2_backup_files: backed up", path=path, bucket=file_section.bucket, key=key)
     return BackupFilesResult(backed_up=backed_up, failed=failed)
+
+
+def _pretty_json(value: str) -> str:
+    """Pretty-print JSON object/array values (indent 2); keep other values raw."""
+    import json
+
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return value
+    if isinstance(parsed, (dict, list)):
+        return json.dumps(parsed, indent=2)
+    return value
+
+
+def _envvar_content(name: str, secret: bool) -> tuple[str, str]:
+    """``(content, note)`` for one variable; ``note`` flags empty/missing values.
+
+    Missing → ``Not found``, empty → ``empty`` (full markers, also for secrets);
+    secrets are truncated to their last 3 characters, other values are complete
+    (JSON object/array values pretty-printed). The content goes only to R2, never
+    to results or logs.
+    """
+    value = os.environ.get(name)
+    if value is None:
+        return "Not found", "Not found"
+    if not value:
+        return "empty", "empty"
+    if secret:
+        return value[-3:], ""
+    return _pretty_json(value), ""
+
+
+class BackupEnvVarsInput(BaseModel):
+    """``r2-backup-envvars`` takes the run's timestamp; its configuration is worker env."""
+
+    ts: str
+
+
+class BackupEnvVarsResult(BaseModel):
+    backed_up: list[BackedUpEnvVar] = []
+    failed: list[str] = []
+
+
+@workflows.activity(
+    name="r2-backup-envvars",
+    start_to_close_timeout=timedelta(seconds=60),
+    retry_policy_max_attempts=3,
+    retry_policy_backoff_coefficient=2.0,
+)
+async def r2_backup_envvars(params: BackupEnvVarsInput) -> BackupEnvVarsResult:
+    """Back up the ``envvar``/``envvarnodisplay`` variables to R2, best-effort each.
+
+    Each variable becomes one object at ``<root>/<ts>/<subfolder>/<VARIABLE>`` in its
+    section's ``destbucket`` (``text/plain``): full value for ``envvar``, last 3
+    characters for ``envvarnodisplay``; missing → ``Not found``, empty → ``empty``.
+    An R2 failure is recorded in ``failed`` as ``<name>:r2_upload_failed:<detail>``
+    and does not fail the run; configuration errors raise non-retryable. Contents
+    never appear in the result or the logs.
+    """
+    import structlog
+
+    logger = structlog.get_logger("workflows.r2_backup_envvars")
+    cfg = _r2_config()
+    config = _backup_config()
+    r2 = _r2_client(cfg)
+    backed_up: list[BackedUpEnvVar] = []
+    failed: list[str] = []
+    for section, secret in ((config.envvar, False), (config.envvarnodisplay, True)):
+        if section is None:
+            continue
+        for name in section.names:
+            content, note = _envvar_content(name, secret)
+            key = _backup_key(section, params.ts, name)
+            try:
+                r2.put_object(
+                    Bucket=section.bucket,
+                    Key=key,
+                    Body=content.encode("utf-8"),
+                    ContentType="text/plain",
+                )
+            except Exception as error:
+                detail, _ = _r2_error_detail(error)
+                failed.append(f"{name}:r2_upload_failed:{detail}")
+                logger.warning(
+                    "r2_backup_envvars: upload failed", variable=name, error=detail
+                )
+                continue
+            backed_up.append(
+                BackedUpEnvVar(name=name, bucket=section.bucket, key=key, note=note)
+            )
+            logger.info(
+                "r2_backup_envvars: backed up",
+                variable=name,
+                bucket=section.bucket,
+                key=key,
+            )
+    return BackupEnvVarsResult(backed_up=backed_up, failed=failed)
 
 
 class BackupSkillsInput(BaseModel):
@@ -630,7 +767,7 @@ async def r2_backup_skills(params: BackupSkillsInput) -> BackupSkillsResult:
 
     logger = structlog.get_logger("workflows.r2_backup_skills")
     cfg = _r2_config()
-    _, skill_section = _backup_config()
+    skill_section = _backup_config().skill
     if skill_section is None:
         return BackupSkillsResult()
     r2 = _r2_client(cfg)
@@ -681,18 +818,21 @@ async def r2_backup_skills(params: BackupSkillsInput) -> BackupSkillsResult:
 
 @workflows.workflow.define(name="sync-testlog-to-r2")
 class SyncTestLogToR2:
-    """Back up the configured repo files and Vibe skills to R2."""
+    """Back up the configured repo files, environment variables and Vibe skills to R2."""
 
     @workflows.workflow.entrypoint
     async def run(self, data: SyncTestLogToR2Input) -> SyncTestLogToR2Output:
         timestamp = await r2_backup_timestamp(BackupTimestampInput())
         prune = await r2_prune_backups(PruneBackupsInput(now_ts=timestamp.ts))
         files = await r2_backup_files(BackupFilesInput(ts=timestamp.ts))
+        envvars = await r2_backup_envvars(BackupEnvVarsInput(ts=timestamp.ts))
         skills = await r2_backup_skills(BackupSkillsInput(ts=timestamp.ts))
         return SyncTestLogToR2Output(
             backup_ts=timestamp.ts,
             files_backed_up=files.backed_up,
             files_failed=files.failed,
+            envvars_backed_up=envvars.backed_up,
+            envvars_failed=envvars.failed,
             skills_backed_up=skills.backed_up,
             skills_failed=skills.failed,
             pruned_folders=len(prune.deleted_folders),

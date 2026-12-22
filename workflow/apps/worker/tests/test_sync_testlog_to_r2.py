@@ -23,11 +23,13 @@ from mistralai.workflows.testing import create_test_worker
 from test_update_github_log import CLIENT_TIMEOUT, WORKFLOW_EXECUTION_TIMEOUT
 from worker.workflows import sync_testlog_to_r2, update_github_log
 from worker.workflows.sync_testlog_to_r2 import (
+    BackupEnvVarsInput,
     BackupFilesInput,
     BackupSkillsInput,
     BackupTimestampInput,
     PruneBackupsInput,
     SyncTestLogToR2,
+    r2_backup_envvars,
     r2_backup_files,
     r2_backup_skills,
     r2_backup_timestamp,
@@ -185,6 +187,10 @@ def files_input() -> BackupFilesInput:
 
 def skills_input() -> BackupSkillsInput:
     return BackupSkillsInput(ts=NOW_TS)
+
+
+def envvars_input() -> BackupEnvVarsInput:
+    return BackupEnvVarsInput(ts=NOW_TS)
 
 
 async def test_files_backed_up_under_timestamp_prefix(
@@ -488,6 +494,211 @@ async def test_r2_server_error_is_recorded_per_file(
     ]
 
 
+async def test_envvars_backed_up_full_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_r2 = FakeR2()
+    env = json.dumps(
+        {
+            "envvar": {
+                "origin": "mistral workflows",
+                "list": ["GITHUB_LOG_OWNER", "SYNC_TEST_PLAIN_VALUE"],
+                "destbucket": "docs",
+                "destfolder": "bk",
+                "destsubfolder": "env",
+            }
+        }
+    )
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
+    monkeypatch.setenv("GITHUB_LOG_OWNER", "guili244540")
+    monkeypatch.setenv("SYNC_TEST_PLAIN_VALUE", "hello world")
+
+    result = await r2_backup_envvars(envvars_input())
+
+    assert result.failed == []
+    assert [v.name for v in result.backed_up] == ["GITHUB_LOG_OWNER", "SYNC_TEST_PLAIN_VALUE"]
+    owner, plain = result.backed_up
+    assert owner.key == f"{PREFIX}/env/GITHUB_LOG_OWNER"
+    assert owner.bucket == "docs"
+    assert owner.note == ""
+    puts = {p["Key"]: p for p in fake_r2.put_objects}
+    assert puts[f"{PREFIX}/env/GITHUB_LOG_OWNER"]["Body"] == b"guili244540"
+    assert puts[f"{PREFIX}/env/SYNC_TEST_PLAIN_VALUE"]["Body"] == b"hello world"
+    for put in puts.values():
+        assert put["ContentType"] == "text/plain"
+        assert put["Bucket"] == "docs"
+
+
+async def test_envvar_json_value_is_pretty_printed(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_r2 = FakeR2()
+    env = json.dumps(
+        {
+            "envvar": {
+                "origin": "mistral workflows",
+                "list": ["SYNC_TEST_JSON_VALUE", "SYNC_TEST_SCALAR_VALUE", "SYNC_TEST_RAW_VALUE"],
+                "destbucket": "docs",
+            }
+        }
+    )
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
+    monkeypatch.setenv("SYNC_TEST_JSON_VALUE", '{"a": 1, "b": [2, 3]}')
+    monkeypatch.setenv("SYNC_TEST_SCALAR_VALUE", "123")
+    monkeypatch.setenv("SYNC_TEST_RAW_VALUE", "not json {")
+
+    result = await r2_backup_envvars(envvars_input())
+
+    assert result.failed == []
+    puts = {p["Key"]: p for p in fake_r2.put_objects}
+    assert puts[f"{PREFIX}/env/SYNC_TEST_JSON_VALUE"]["Body"].decode() == (
+        '{\n  "a": 1,\n  "b": [\n    2,\n    3\n  ]\n}'
+    )
+    assert puts[f"{PREFIX}/env/SYNC_TEST_SCALAR_VALUE"]["Body"] == b"123"
+    assert puts[f"{PREFIX}/env/SYNC_TEST_RAW_VALUE"]["Body"] == b"not json {"
+
+
+async def test_envvarnodisplay_backs_up_last_three_chars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_r2 = FakeR2()
+    env = json.dumps(
+        {
+            "envvarnodisplay": {
+                "origin": "mistral workflows",
+                "list": ["SYNC_TEST_SECRET_VALUE", "SYNC_TEST_SHORT_SECRET"],
+                "destbucket": "docs",
+            }
+        }
+    )
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
+    monkeypatch.setenv("SYNC_TEST_SECRET_VALUE", "super-secret-token")
+    monkeypatch.setenv("SYNC_TEST_SHORT_SECRET", "ab")
+
+    result = await r2_backup_envvars(envvars_input())
+
+    assert result.failed == []
+    puts = {p["Key"]: p for p in fake_r2.put_objects}
+    assert puts[f"{PREFIX}/env/SYNC_TEST_SECRET_VALUE"]["Body"] == b"ken"
+    assert puts[f"{PREFIX}/env/SYNC_TEST_SHORT_SECRET"]["Body"] == b"ab"
+    assert "super-secret-token" not in str(result)
+
+
+async def test_envvar_missing_and_empty_markers(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_r2 = FakeR2()
+    env = json.dumps(
+        {
+            "envvar": {
+                "origin": "mistral workflows",
+                "list": ["SYNC_TEST_MISSING_VALUE", "SYNC_TEST_EMPTY_VALUE"],
+                "destbucket": "docs",
+            }
+        }
+    )
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
+    monkeypatch.setenv("SYNC_TEST_EMPTY_VALUE", "")
+
+    result = await r2_backup_envvars(envvars_input())
+
+    assert result.failed == []
+    notes = {v.name: v.note for v in result.backed_up}
+    assert notes == {"SYNC_TEST_MISSING_VALUE": "Not found", "SYNC_TEST_EMPTY_VALUE": "empty"}
+    puts = {p["Key"]: p for p in fake_r2.put_objects}
+    assert puts[f"{PREFIX}/env/SYNC_TEST_MISSING_VALUE"]["Body"] == b"Not found"
+    assert puts[f"{PREFIX}/env/SYNC_TEST_EMPTY_VALUE"]["Body"] == b"empty"
+
+
+async def test_envvarnodisplay_markers_are_not_truncated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_r2 = FakeR2()
+    env = json.dumps(
+        {
+            "envvarnodisplay": {
+                "origin": "mistral workflows",
+                "list": ["SYNC_TEST_MISSING_SECRET", "SYNC_TEST_EMPTY_SECRET"],
+                "destbucket": "docs",
+            }
+        }
+    )
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
+    monkeypatch.setenv("SYNC_TEST_EMPTY_SECRET", "")
+
+    result = await r2_backup_envvars(envvars_input())
+
+    assert result.failed == []
+    puts = {p["Key"]: p for p in fake_r2.put_objects}
+    assert puts[f"{PREFIX}/env/SYNC_TEST_MISSING_SECRET"]["Body"] == b"Not found"
+    assert puts[f"{PREFIX}/env/SYNC_TEST_EMPTY_SECRET"]["Body"] == b"empty"
+
+
+async def test_envvar_duplicates_are_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_r2 = FakeR2()
+    env = json.dumps(
+        {
+            "envvar": {
+                "origin": "mistral workflows",
+                "list": ["SYNC_TEST_DUP_VALUE", "SYNC_TEST_DUP_VALUE"],
+                "destbucket": "docs",
+            }
+        }
+    )
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
+    monkeypatch.setenv("SYNC_TEST_DUP_VALUE", "once")
+
+    result = await r2_backup_envvars(envvars_input())
+
+    assert [v.name for v in result.backed_up] == ["SYNC_TEST_DUP_VALUE"]
+    assert len(fake_r2.put_objects) == 1
+
+
+async def test_envvar_sections_absent_return_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_r2(monkeypatch, FakeR2(), R2_ADDITIONAL=FILE_BACKUP_ENV)
+
+    result = await r2_backup_envvars(envvars_input())
+
+    assert result.backed_up == []
+    assert result.failed == []
+
+
+async def test_envvar_r2_failure_is_recorded_per_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_r2 = FakeR2(error=client_error("AccessDenied", 403))
+    env = json.dumps(
+        {
+            "envvar": {
+                "origin": "mistral workflows",
+                "list": ["SYNC_TEST_FAILURE_VALUE"],
+                "destbucket": "docs",
+            }
+        }
+    )
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
+    monkeypatch.setenv("SYNC_TEST_FAILURE_VALUE", "x")
+
+    result = await r2_backup_envvars(envvars_input())
+
+    assert result.backed_up == []
+    assert result.failed == ["SYNC_TEST_FAILURE_VALUE:r2_upload_failed:AccessDenied(403)"]
+
+
+async def test_envvar_origin_unsupported_is_non_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = json.dumps(
+        {
+            "envvar": {
+                "origin": "gitrepo",
+                "list": ["SYNC_TEST_ORIGIN_VALUE"],
+                "destbucket": "docs",
+            }
+        }
+    )
+    install_fake_r2(monkeypatch, FakeR2(), R2_ADDITIONAL=env)
+
+    with pytest.raises(WorkflowError, match="r2_backup_origin_unsupported:gitrepo") as exc_info:
+        await r2_backup_envvars(envvars_input())
+
+    assert exc_info.value.non_retryable is True
+
+
 SKILLS = {
     "update-github-log": {"body": "# Skill: update-github-log\n\nLog tests.", "version": 38},
     "sync-testlog-to-r2": {
@@ -593,6 +804,21 @@ async def test_backs_up_configured_skills(monkeypatch: pytest.MonkeyPatch) -> No
     asset = puts[f"{PREFIX}/skill/sync-testlog-to-r2/assets/scripts/run.sh"]
     assert asset["Body"].decode("utf-8") == "#!/bin/sh\necho hi\n"
     assert "files-key" not in str(result)
+
+
+async def test_skill_duplicates_are_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_r2 = FakeR2()
+    env = json.dumps(
+        {"skill": {**SKILL_SECTION, "list": ["update-github-log", "update-github-log"]}}
+    )
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
+    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
+
+    result = await r2_backup_skills(skills_input())
+
+    assert result.backed_up == ["update-github-log"]
+    assert result.failed == []
+    assert len(fake_r2.put_objects) == 1
 
 
 async def test_skill_destbucket_and_root_override(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -870,6 +1096,7 @@ async def start_and_run(temporal_env, input: dict) -> dict:
             r2_backup_timestamp,
             r2_prune_backups,
             r2_backup_files,
+            r2_backup_envvars,
             r2_backup_skills,
         ],
     ):
@@ -941,6 +1168,56 @@ async def test_sync_r2_failure_is_recorded_not_raised(
         f"{WORKBOOK_PATH}:r2_upload_failed:AccessDenied(403)",
         f"{README_PATH}:r2_upload_failed:AccessDenied(403)",
     ]
+
+
+async def test_sync_backs_up_envvars_and_ignores_unknown_sections(
+    temporal_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_r2 = FakeR2()
+    env = json.dumps(
+        {
+            "envvar": {
+                "origin": "mistral workflows",
+                "list": ["SYNC_TEST_WORKFLOW_VALUE", "SYNC_TEST_MISSING_VALUE"],
+                "destbucket": "docs",
+                "destfolder": "bk",
+                "destsubfolder": "env",
+            },
+            "envvarnodisplay": {
+                "origin": "mistral workflows",
+                "list": ["SYNC_TEST_WORKFLOW_SECRET"],
+                "destbucket": "docs",
+                "destfolder": "bk",
+                "destsubfolder": "env",
+            },
+            "file": FILE_SECTION,
+            "skill": SKILL_SECTION,
+            "cfudatabase": {"origin": "storage_bucket", "destbucket": "cfu"},
+        }
+    )
+    install_fake_r2(monkeypatch, fake_r2, R2_ADDITIONAL=env)
+    install_fake_github_files(monkeypatch, FakeGitHubFiles(GITHUB_FILES))
+    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
+    monkeypatch.setenv("SYNC_TEST_WORKFLOW_VALUE", "workflow-value")
+    monkeypatch.setenv("SYNC_TEST_WORKFLOW_SECRET", "workflow-secret-token")
+
+    result = await start_and_run(temporal_env, {})
+
+    assert [v["name"] for v in result["envvars_backed_up"]] == [
+        "SYNC_TEST_WORKFLOW_VALUE",
+        "SYNC_TEST_MISSING_VALUE",
+        "SYNC_TEST_WORKFLOW_SECRET",
+    ]
+    notes = {v["name"]: v["note"] for v in result["envvars_backed_up"]}
+    assert notes["SYNC_TEST_MISSING_VALUE"] == "Not found"
+    assert result["envvars_failed"] == []
+    puts = {p["Key"]: p for p in fake_r2.put_objects}
+    assert puts[f"{PREFIX}/env/SYNC_TEST_WORKFLOW_VALUE"]["Body"] == b"workflow-value"
+    assert puts[f"{PREFIX}/env/SYNC_TEST_WORKFLOW_SECRET"]["Body"] == b"ken"
+    assert all(p["Bucket"] == "docs" for p in fake_r2.put_objects)
+    assert "workflow-secret-token" not in str(result)
+    assert [f["path"] for f in result["files_backed_up"]] == [WORKBOOK_PATH, README_PATH]
+    assert result["skills_backed_up"] == ["update-github-log", "sync-testlog-to-r2"]
 
 
 async def test_sync_prunes_old_backups_before_uploading(
