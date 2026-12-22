@@ -14,7 +14,7 @@ never cross the workflow boundary and never appear in logs or results. R2 is
 S3-compatible, so the upload is a plain ``put_object`` with boto3 (region ``auto``, SigV4,
 path-style addressing). Every run writes under its own backup folder ``bk/<ts>``, where
 ``<ts>`` is the 14-digit UTC timestamp ``YYYYMMDDHHMISS``: the workbook lands at
-``bk/<ts>/<file name>`` and the skills at ``bk/<ts>/<destfolder>/<name>.md``, so each run
+``bk/<ts>/<file name>`` and the skills at ``bk/<ts>/<destsubfolder>/<name>.md``, so each run
 keeps its own backup folder instead of overwriting the previous one. An explicit
 ``R2_OBJECT_KEY`` is still used verbatim (no prefix) as an escape hatch. Every run also
 prunes ``bk/`` (see ``r2_prune_backups``): folders older than 1 year are deleted, folders
@@ -34,8 +34,8 @@ Run shape (deterministic workflow, side effects in activities)::
     r2_upload_testlog   put_object the bytes to ``bk/<ts>/<file name>`` in the configured
                         bucket (``R2_OBJECT_KEY``, when set, is used verbatim)
     r2_backup_skills    when ``R2_ADDITIONAL`` names skills, back each up as
-                        ``bk/<ts>/<destfolder>/<name>.md`` (SKILL.md form, restorable via
-                        ``write_skill``) in ``destbucket`` — best-effort, secondary
+                        ``bk/<ts>/<destsubfolder>/<name>.md`` (SKILL.md form, restorable
+                        via ``write_skill``) in ``destbucket`` — best-effort, secondary
                         to the workbook copy
 """
 
@@ -367,9 +367,12 @@ def _skills_backup_config(cfg: dict[str, str | None]) -> dict[str, object] | Non
     """Parse the ``R2_ADDITIONAL`` env var into a skill-backup config.
 
     Expected shape: ``{"skill": {"origin": "aiskill", "list": [...], "destbucket": ...,
-    "destfolder": ...}}``. Unset/empty, or no ``skill`` key, means no skill backup.
-    ``destbucket`` falls back to the workbook bucket; ``destfolder`` defaults to
-    ``skills``. Malformed values are non-retryable configuration errors.
+    "destfolder": ..., "destsubfolder": ...}}``. Unset/empty, or no ``skill`` key, means
+    no skill backup. ``destbucket`` falls back to the workbook bucket. The subfolder
+    inside the run's ``bk/<ts>/`` prefix resolves as ``destsubfolder`` → legacy
+    ``destfolder`` → ``skills``; ``destfolder`` is otherwise ignored — the ``bk/`` root
+    stays hardcoded until it becomes configurable. Malformed values are non-retryable
+    configuration errors.
     """
     import json
 
@@ -398,7 +401,8 @@ def _skills_backup_config(cfg: dict[str, str | None]) -> dict[str, object] | Non
     ):
         raise workflows.WorkflowError("r2_backup_skill_list_invalid", non_retryable=True)
     bucket = skill_cfg.get("destbucket") or cfg["bucket"]
-    folder = str(skill_cfg.get("destfolder") or "skills").strip("/")
+    subfolder = skill_cfg.get("destsubfolder") or skill_cfg.get("destfolder")
+    folder = str(subfolder or "skills").strip("/")
     return {"names": [name.strip() for name in names], "bucket": bucket, "folder": folder}
 
 
@@ -484,9 +488,10 @@ def _skill_assets(skill: object) -> dict[str, str]:
 async def r2_backup_skills(params: BackupSkillsInput) -> BackupSkillsResult:
     """Back up the configured Vibe skills to R2 as SKILL.md files, plus any assets.
 
-    Objects land at ``<backup_prefix>/<destfolder>/<name>.md`` in ``destbucket`` — each run
-    in its own ``bk/<ts>`` folder (``destbucket``/``destfolder`` from
-    ``R2_ADDITIONAL``). Best-effort and secondary to the workbook copy: a missing or
+    Objects land at ``<backup_prefix>/<destsubfolder>/<name>.md`` in ``destbucket`` —
+    each run in its own ``bk/<ts>`` folder (``destbucket``/``destsubfolder`` from
+    ``R2_ADDITIONAL``; legacy ``destfolder`` applies when ``destsubfolder`` is absent).
+    Best-effort and secondary to the workbook copy: a missing or
     failing skill is recorded in ``failed`` and does not fail the run. A Mistral API + S3
     call, so it stays out of ``GITHUB_API_RATE_LIMIT``. Credentials never appear in the
     result or the logs.

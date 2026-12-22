@@ -289,7 +289,8 @@ BACKUP_ENV = json.dumps(
             "origin": "aiskill",
             "list": ["update-github-log", "sync-testlog-to-r2"],
             "destbucket": "docs",
-            "destfolder": "skill",
+            "destfolder": "bk",
+            "destsubfolder": "skill",
         }
     }
 )
@@ -420,6 +421,33 @@ async def test_destbucket_falls_back_to_r2_bucket(monkeypatch: pytest.MonkeyPatc
     assert fake_r2.put_objects[0]["Key"] == f"{PREFIX}/skills/update-github-log.md"  # default folder
 
 
+async def test_legacy_destfolder_used_when_no_destsubfolder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_r2 = FakeR2()
+    install_fake_r2(monkeypatch, fake_r2)
+    install_fake_skills(monkeypatch, FakeSkillsAPI(SKILLS))
+    monkeypatch.setenv(
+        "R2_ADDITIONAL",
+        json.dumps(
+            {
+                "skill": {
+                    "origin": "aiskill",
+                    "list": ["update-github-log"],
+                    "destbucket": "docs",
+                    "destfolder": "skill",
+                }
+            }
+        ),
+    )
+
+    result = await r2_backup_skills(sync_testlog_to_r2.BackupSkillsInput(backup_prefix=PREFIX))
+
+    assert result.backed_up == ["update-github-log"]
+    assert result.failed == []
+    assert [p["Key"] for p in fake_r2.put_objects] == [f"{PREFIX}/skill/update-github-log.md"]
+
+
 async def test_invalid_backup_json_is_non_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_r2(monkeypatch, FakeR2())
     monkeypatch.setenv("R2_ADDITIONAL", "{skill:{origin:aiskill}}")
@@ -468,7 +496,8 @@ async def test_unknown_skill_is_recorded_as_failed(monkeypatch: pytest.MonkeyPat
                     "origin": "aiskill",
                     "list": ["update-github-log", "no-such-skill"],
                     "destbucket": "docs",
-                    "destfolder": "skill",
+                    "destfolder": "bk",
+                    "destsubfolder": "skill",
                 }
             }
         ),
