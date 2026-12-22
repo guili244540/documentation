@@ -52,3 +52,24 @@ When the implementation is done, move both files into `archive/` and rename
 them with the completion date as a midfix — `SPEC.<yyyymmdd>.md` and
 `IMPLEMENTATION_PLAN.<yyyymmdd>.md` (e.g. `SPEC.20261123.md`) — so the root
 only ever holds the spec and plan of the work currently in progress.
+
+# Python Project Conventions
+
+## Code Structure & Cleanliness
+- **Small, single-purpose functions:** Extract helper functions whenever a block of logic requires a section comment or exceeds ~25 lines.
+- **Flat control flow:** Use early returns (guard clauses) instead of nested `if/else` blocks. Keep indentation <= 3 levels.
+- **Pure logic vs. I/O:** Keep business logic and data transformations pure; isolate file I/O, HTTP calls, and DB queries at the edges.
+- **Data structures:** Use `@dataclass` or Pydantic models instead of untyped dictionaries or heavy stateful classes.
+
+## Typing, Naming & Idioms
+- **Strict typing:** Annotate all function parameters and return types using Python 3.10+ syntax (`list[str]`, `X | None`). Never use `Any`.
+- **Naming:** Use `snake_case` for functions/variables, `PascalCase` for classes, and `UPPER_SNAKE_CASE` for constants. Prefix booleans with `is_`, `has_`, or `can_`.
+- **Exceptions:** Catch specific exceptions only (`except ValueError:`). Never use bare `except:` or swallow errors silently. Chain exceptions with `raise ... from err`.
+- **Standard library idioms:** Use `pathlib.Path` for file paths and `with` context managers for all resources.
+- **Comments:** Do not write comments explaining *what* the code does. Only document *why* a non-obvious constraint or workaround exists.
+
+## Mandatory Verification Before Finishing
+After modifying Python files, always run these commands and fix any errors before finishing:
+1. `ruff check --fix . && ruff format .`
+2. `mypy .` (or `pyright`)
+3. `pytest`
