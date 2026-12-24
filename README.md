@@ -28,7 +28,7 @@ A place to keep track and evaluate our chat for reuse.
 
 ### Worker test suite
 
-81 tests, all passing (`81 passed`). "Workflow" tests run the full workflow in Temporal's time-skipping test environment; "activity" tests call the activity directly against a fake Files API; "entrypoint" tests exercise the worker process's signal handling.
+82 tests, all passing (`82 passed`). "Workflow" tests run the full workflow in Temporal's time-skipping test environment; "activity" tests call the activity directly against a fake Files API; "entrypoint" tests exercise the worker process's signal handling.
 
 | # | Test | File | Level | Purpose | What it verifies |
 |---|------|------|-------|---------|------------------|
@@ -112,8 +112,9 @@ A place to keep track and evaluate our chat for reuse.
 | 78 | test_envvar_origin_unsupported_is_non_retryable | test_sync_testlog_to_r2.py | activity | envvar `origin` != mistral workflows | `r2_backup_origin_unsupported:<o>`, non-retryable |
 | 79 | test_skill_duplicates_are_skipped | test_sync_testlog_to_r2.py | activity | Duplicate skill entries | Backed up once (first occurrence wins) |
 | 80 | test_sync_backs_up_envvars_and_ignores_unknown_sections | test_sync_testlog_to_r2.py | workflow | Sync with all sections + `cfudatabase` | Env vars backed up (secret truncated), unknown section ignored, no secret in result |
+| 81 | test_prune_paginates_without_passing_none_continuation_token | test_sync_testlog_to_r2.py | activity | Prune pagination | First `list_objects_v2` call omits `ContinuationToken` (botocore rejects an explicit `None`); later pages pass the real token; multi-page prune succeeds with no errors |
 
-Rows 16-18 are one test function parametrized over three signal pairs; row 47 is one test function parametrized over two auth statuses (81 tests total).
+Rows 16-18 are one test function parametrized over three signal pairs; row 47 is one test function parametrized over two auth statuses (82 tests total).
 
 **Getting the workbook out — the supported approach:**
 

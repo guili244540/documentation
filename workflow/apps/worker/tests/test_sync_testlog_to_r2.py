@@ -75,6 +75,9 @@ GITHUB_FILES = {
 }
 
 
+_UNSET = object()
+
+
 class FakeR2:
     """Serves the S3 ``put_object``/``list_objects_v2``/``delete_objects`` calls from memory."""
 
@@ -85,6 +88,7 @@ class FakeR2:
         self.deleted: list[str] = []
         self.list_error: Exception | None = None
         self.delete_error: Exception | None = None
+        self.list_tokens: list[str | None] = []
 
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> dict:
         if self.error is not None:
@@ -95,13 +99,23 @@ class FakeR2:
         self.objects[(Bucket, Key)] = Body
         return {"ETag": '"fake-etag"'}
 
-    def list_objects_v2(self, *, Bucket: str, Prefix: str = "", ContinuationToken=None, **kwargs) -> dict:
+    def list_objects_v2(self, *, Bucket: str, Prefix: str = "", ContinuationToken=_UNSET, **kwargs) -> dict:
         if self.list_error is not None:
             raise self.list_error
+        if ContinuationToken is _UNSET:
+            token = None
+        elif ContinuationToken is None:
+            raise TypeError(
+                "Invalid type for parameter ContinuationToken, value: None, "
+                "type: <class 'NoneType'>, valid types: <class 'str'>"
+            )
+        else:
+            token = ContinuationToken
+        self.list_tokens.append(token)
         keys = sorted(
             key for (bucket, key) in self.objects if bucket == Bucket and key.startswith(Prefix)
         )
-        start = int(ContinuationToken) if ContinuationToken else 0
+        start = int(token) if token else 0
         page = keys[start : start + 2]
         truncated = start + 2 < len(keys)
         return {
@@ -1040,6 +1054,23 @@ async def test_prune_covers_distinct_roots_and_buckets(
     assert result.deleted_objects == 2
     assert result.errors == []
     assert fake.objects == {}
+
+
+async def test_prune_paginates_without_passing_none_continuation_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeR2()
+    install_fake_r2(monkeypatch, fake)
+    seed_backup_folders(fake, ["20200101000000", "20261209000000", NOW_TS])
+
+    result = await r2_prune_backups(PruneBackupsInput(now_ts=NOW_TS))
+
+    assert result.errors == []
+    assert result.deleted_folders == ["bk/20200101000000"]
+    assert result.deleted_objects == 2
+    assert len(fake.list_tokens) > 1
+    assert fake.list_tokens[0] is None
+    assert all(token is not None for token in fake.list_tokens[1:])
 
 
 async def test_prune_list_failure_is_reported_not_raised(

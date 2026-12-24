@@ -396,11 +396,10 @@ async def r2_prune_backups(params: PruneBackupsInput) -> PruneBackupsResult:
         try:
             token = None
             while True:
-                page = client.list_objects_v2(
-                    Bucket=bucket,
-                    Prefix=prefix,
-                    ContinuationToken=token,
-                )
+                list_kwargs: dict[str, str] = {"Bucket": bucket, "Prefix": prefix}
+                if token is not None:
+                    list_kwargs["ContinuationToken"] = token
+                page = client.list_objects_v2(**list_kwargs)
                 for obj in page.get("Contents") or []:
                     key = obj["Key"]
                     segment = key[len(prefix):].split("/", 1)[0]
