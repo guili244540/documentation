@@ -1,10 +1,16 @@
-"""Workbook helpers for the test log: sheet structure, Lists values, row writing."""
+"""Workbook helpers for the test log: sheet structure, Lists values, row writing.
+
+The ``_inspect_log`` / ``_apply_entry`` / ``_find_entry`` functions are pure:
+they take and return base64 workbook content and perform no I/O and no
+environment reads, so the storage backend can change without touching them.
+"""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
 import mistralai.workflows as workflows
+from pydantic import BaseModel
 
 if TYPE_CHECKING:
     from worker.workflows.update_github_log import NewTestEntry
@@ -181,3 +187,174 @@ def _last_data_row(ws: object, header_row: int) -> int:
         if any(cell.value is not None for cell in row):
             last = row[0].row
     return last
+
+
+class LogInspection(BaseModel):
+    """What ``_inspect_log`` extracts from the workbook content."""
+
+    headers: list[str]
+    existing_test_ids: list[int]
+    next_test_id: int
+
+
+class EntryMatch(BaseModel):
+    """What ``_find_entry`` reports about a Test ID row."""
+
+    verified: bool
+    detail: str
+
+
+def _load_log_sheet(
+    content_b64: str, sheet: str, header_row: int, *, rich_text: bool = True
+) -> tuple[object, object, dict[str, int]]:
+    """Load the workbook and return ``(workbook, log sheet, header map)``.
+
+    Raises ``github_log_file_not_a_workbook`` when the content is not a
+    readable workbook with the configured sheet; ``_require_headers`` errors
+    (``unexpected_sheet_structure``) propagate unchanged.
+    """
+    import base64
+    import io
+
+    import openpyxl
+
+    try:
+        workbook = openpyxl.load_workbook(
+            io.BytesIO(base64.b64decode(content_b64)), rich_text=rich_text
+        )
+        ws = workbook[sheet]
+        mapping = _require_headers(ws, header_row)
+    except workflows.WorkflowError:
+        raise
+    except (KeyError, ValueError, TypeError, OSError):
+        raise workflows.WorkflowError(
+            "github_log_file_not_a_workbook", non_retryable=True
+        ) from None
+    return workbook, ws, mapping
+
+
+def _inspect_log(content_b64: str, sheet: str, header_row: int) -> LogInspection:
+    """Extract the headers, existing Test IDs and next free Test ID from the content."""
+    _, ws, mapping = _load_log_sheet(content_b64, sheet, header_row)
+    id_column = mapping["Test ID"]
+    existing: list[int] = []
+    for row in ws.iter_rows(
+        min_row=header_row + 1, max_row=ws.max_row, max_col=id_column
+    ):
+        value = row[-1].value
+        if isinstance(value, (int, float)):
+            existing.append(int(value))
+    return LogInspection(
+        headers=list(mapping.keys()),
+        existing_test_ids=existing,
+        next_test_id=max(existing, default=0) + 1,
+    )
+
+
+def _locate_row(
+    ws: object, id_column: int, header_row: int, test_id: int, update_existing: bool
+) -> tuple[int, int | None]:
+    """``(row_index, source_row)`` for the commit: the existing row, or the append row.
+
+    Update mode requires the Test ID to exist; append mode requires it to be free.
+    ``source_row`` is the row whose style a new row copies (``None`` in update mode).
+    """
+    if update_existing:
+        for row in ws.iter_rows(
+            min_row=header_row + 1, max_row=ws.max_row, max_col=id_column
+        ):
+            value = row[-1].value
+            if isinstance(value, (int, float)) and int(value) == test_id:
+                return row[0].row, None
+        raise workflows.WorkflowError(
+            f"test_id_not_found:{test_id}", non_retryable=True
+        )
+    for row in ws.iter_rows(
+        min_row=header_row + 1, max_row=ws.max_row, max_col=id_column
+    ):
+        value = row[-1].value
+        if isinstance(value, (int, float)) and int(value) == test_id:
+            raise workflows.WorkflowError(
+                f"test_id_already_exists:{test_id}", non_retryable=True
+            )
+    row_index = _last_data_row(ws, header_row) + 1
+    return row_index, row_index - 1
+
+
+def _apply_entry(
+    content_b64: str,
+    entry: NewTestEntry,
+    test_id: int,
+    update_existing: bool,
+    sheet: str,
+    lists_sheet: str,
+    header_row: int,
+    last_row: int,
+) -> str:
+    """Write the entry into the log sheet (append, or update in place).
+
+    Returns the new workbook content, base64-encoded. In update mode fields
+    left ``None`` keep the existing cell content and style; in append mode a
+    new row copies the style of the row above it.
+    """
+    import base64
+    import copy
+    import io
+
+    workbook, ws, mapping = _load_log_sheet(content_b64, sheet, header_row)
+    id_column = mapping["Test ID"]
+    row_index, source_row = _locate_row(
+        ws, id_column, header_row, test_id, update_existing
+    )
+
+    values = _normalise_entry(entry, _lists_values(workbook, lists_sheet))
+    values["Test ID"] = test_id
+
+    for header, value in values.items():
+        if header not in mapping:
+            continue
+        if update_existing and value is None:
+            continue  # not provided: keep the existing cell content
+        target = ws.cell(row=row_index, column=mapping[header], value=value)
+        if update_existing:
+            continue  # in-place update: keep the existing cell style
+        if source_row is not None and source_row > header_row:
+            src = ws.cell(row=source_row, column=mapping[header])
+            target.font = copy.copy(src.font)
+            target.border = copy.copy(src.border)
+            target.fill = copy.copy(src.fill)
+            target.alignment = copy.copy(src.alignment)
+            target.number_format = src.number_format
+
+    _rebuild_data_validations(workbook, lists_sheet, last_row)
+
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def _find_entry(
+    content_b64: str, test_id: int, question: str, sheet: str, header_row: int
+) -> EntryMatch:
+    """Locate the Test ID row and compare its question against ``question``."""
+    _, ws, mapping = _load_log_sheet(
+        content_b64, sheet, header_row, rich_text=False
+    )
+    id_column = mapping["Test ID"]
+    question_column = mapping["Question received"]
+    for row in ws.iter_rows(min_row=header_row + 1, max_row=ws.max_row):
+        row_test_id = row[id_column - 1].value if len(row) >= id_column else None
+        if isinstance(row_test_id, (int, float)) and int(row_test_id) == test_id:
+            row_question = (
+                row[question_column - 1].value
+                if len(row) >= question_column
+                else None
+            )
+            if row_question == question:
+                return EntryMatch(
+                    verified=True, detail="row found with matching question"
+                )
+            return EntryMatch(
+                verified=False, detail="row found but question differs"
+            )
+    return EntryMatch(verified=False, detail="row not found in file after commit")

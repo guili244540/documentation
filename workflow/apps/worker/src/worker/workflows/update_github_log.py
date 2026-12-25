@@ -2,8 +2,10 @@
 
 The ``purge-testlog-files`` retention workflow lives here too; ``download-testlog``
 is in ``download_testlog.py``. The full behavior reference (configuration, sheets,
-run shape) is in the repository README; GitHub plumbing is in ``github_log_client.py``
-and workbook helpers in ``testlog_workbook.py``. Every GitHub call happens inside an
+run shape) is in the repository README. The storage port and its GitHub
+implementation are in ``github_log_client.py``; the pure workbook functions are
+in ``testlog_workbook.py`` — the activities here only orchestrate storage reads,
+workbook transforms and storage writes. Every GitHub call happens inside an
 activity, so the token never crosses the workflow boundary.
 """
 
@@ -17,19 +19,19 @@ import mistralai.workflows as workflows
 from pydantic import BaseModel, ConfigDict, Field
 
 from worker.workflows.github_log_client import (
+    # Re-exported for ``sync_testlog_to_r2`` and the tests, which reach these
+    # seams through this module's namespace.
     _auth_headers,
-    _contents_url,
     _github_async_client,
     _github_config,
-    _require_ok,
+    _testlog_store,
 )
 from worker.workflows.testlog_workbook import (
+    # Re-exported for the tests, which import it from this module.
     EXPECTED_HEADERS,
-    _last_data_row,
-    _lists_values,
-    _normalise_entry,
-    _rebuild_data_validations,
-    _require_headers,
+    _apply_entry,
+    _find_entry,
+    _inspect_log,
 )
 
 GITHUB_API_RATE_LIMIT = workflows.RateLimit(
@@ -336,23 +338,6 @@ class PurgeTestLogFiles:
         return await purge_old_testlog_files(PurgeOldTestLogFilesInput())
 
 
-async def _get_contents(cfg: dict[str, object]) -> "httpx.Response":
-    """GET the workbook file from GitHub; maps network errors, then checks the status."""
-    import httpx
-
-    try:
-        async with _github_async_client(cfg) as client:
-            response = await client.get(
-                _contents_url(cfg),
-                params={"ref": cfg["branch"]},
-                headers=_auth_headers(cfg),
-            )
-    except httpx.RequestError:
-        raise workflows.WorkflowError("github_api_unavailable") from None
-    _require_ok(response, 200)
-    return response
-
-
 @workflows.activity(
     name="github-read-testlog",
     start_to_close_timeout=timedelta(seconds=30),
@@ -362,45 +347,9 @@ async def _get_contents(cfg: dict[str, object]) -> "httpx.Response":
 )
 async def read_testlog(_: ReadTestLogInput) -> SheetState:
     """GET the workbook: base64 bytes, blob sha and the existing Test IDs."""
-    import io
-
     cfg = _github_config()
-    response = await _get_contents(cfg)
-    try:
-        body = response.json()
-        content_b64: str = body["content"]
-        blob_sha: str = body["sha"]
-        if body.get("encoding") != "base64":
-            raise ValueError("not base64")
-    except (ValueError, KeyError, TypeError):
-        raise workflows.WorkflowError(
-            "github_log_file_too_large_or_unexpected_response", non_retryable=True
-        ) from None
-
-    import base64
-
-    import openpyxl
-
-    try:
-        workbook = openpyxl.load_workbook(
-            io.BytesIO(base64.b64decode(content_b64)), rich_text=True
-        )
-        ws = workbook[cfg["sheet"]]
-        mapping = _require_headers(ws, cfg["header_row"])
-    except workflows.WorkflowError:
-        raise
-    except (KeyError, ValueError, OSError):
-        raise workflows.WorkflowError("github_log_file_not_a_workbook", non_retryable=True) from None
-
-    id_column = mapping["Test ID"]
-    existing: list[int] = []
-    for row in ws.iter_rows(
-        min_row=cfg["header_row"] + 1, max_row=ws.max_row, max_col=id_column
-    ):
-        value = row[-1].value
-        if isinstance(value, (int, float)):
-            existing.append(int(value))
-    next_test_id = max(existing, default=0) + 1
+    content_b64, blob_sha = await _testlog_store().read()
+    inspection = _inspect_log(content_b64, cfg["sheet"], cfg["header_row"])
     published = await publish_testlog_file(
         PublishTestLogFileInput(
             base64_content=content_b64,
@@ -410,43 +359,13 @@ async def read_testlog(_: ReadTestLogInput) -> SheetState:
     return SheetState(
         base64_content=content_b64,
         blob_sha=blob_sha,
-        next_test_id=next_test_id,
-        existing_test_ids=existing,
-        headers=list(mapping.keys()),
+        next_test_id=inspection.next_test_id,
+        existing_test_ids=inspection.existing_test_ids,
+        headers=inspection.headers,
         file_name=os.path.basename(cfg["path"]),
         file_id=published.file_id,
         signed_url=published.signed_url,
     )
-
-
-def _locate_row(
-    ws: object, id_column: int, header_row: int, test_id: int, update_existing: bool
-) -> tuple[int, int | None]:
-    """``(row_index, source_row)`` for the commit: the existing row, or the append row.
-
-    Update mode requires the Test ID to exist; append mode requires it to be free.
-    ``source_row`` is the row whose style a new row copies (``None`` in update mode).
-    """
-    if update_existing:
-        for row in ws.iter_rows(
-            min_row=header_row + 1, max_row=ws.max_row, max_col=id_column
-        ):
-            value = row[-1].value
-            if isinstance(value, (int, float)) and int(value) == test_id:
-                return row[0].row, None
-        raise workflows.WorkflowError(
-            f"test_id_not_found:{test_id}", non_retryable=True
-        )
-    for row in ws.iter_rows(
-        min_row=header_row + 1, max_row=ws.max_row, max_col=id_column
-    ):
-        value = row[-1].value
-        if isinstance(value, (int, float)) and int(value) == test_id:
-            raise workflows.WorkflowError(
-                f"test_id_already_exists:{test_id}", non_retryable=True
-            )
-    row_index = _last_data_row(ws, header_row) + 1
-    return row_index, row_index - 1
 
 
 @workflows.activity(
@@ -459,80 +378,26 @@ def _locate_row(
 )
 async def commit_testlog(params: CommitTestLogInput) -> CommitResult:
     """Write the entry to the log sheet (append, or update in place) and PUT the workbook."""
-    import base64
-    import copy
-    import io
-
-    import httpx
-    import openpyxl
-
     cfg = _github_config()
-    try:
-        workbook = openpyxl.load_workbook(
-            io.BytesIO(base64.b64decode(params.base64_content)), rich_text=True
-        )
-        ws = workbook[cfg["sheet"]]
-        mapping = _require_headers(ws, cfg["header_row"])
-    except workflows.WorkflowError:
-        raise
-    except (KeyError, ValueError, OSError):
-        raise workflows.WorkflowError("github_log_file_not_a_workbook", non_retryable=True) from None
-
-    id_column = mapping["Test ID"]
-    row_index, source_row = _locate_row(
-        ws, id_column, cfg["header_row"], params.test_id, params.update_existing
+    new_b64 = _apply_entry(
+        params.base64_content,
+        params.entry,
+        params.test_id,
+        params.update_existing,
+        cfg["sheet"],
+        cfg["lists_sheet"],
+        cfg["header_row"],
+        cfg["last_row"],
     )
-
-    values = _normalise_entry(params.entry, _lists_values(workbook, cfg["lists_sheet"]))
-    values["Test ID"] = params.test_id
-
-    for header, value in values.items():
-        if header not in mapping:
-            continue
-        if params.update_existing and value is None:
-            continue  # not provided: keep the existing cell content
-        target = ws.cell(row=row_index, column=mapping[header], value=value)
-        if params.update_existing:
-            continue  # in-place update: keep the existing cell style
-        if source_row > cfg["header_row"]:
-            src = ws.cell(row=source_row, column=mapping[header])
-            target.font = copy.copy(src.font)
-            target.border = copy.copy(src.border)
-            target.fill = copy.copy(src.fill)
-            target.alignment = copy.copy(src.alignment)
-            target.number_format = src.number_format
-
-    _rebuild_data_validations(workbook, cfg["lists_sheet"], cfg["last_row"])
-
-    buffer = io.BytesIO()
-    workbook.save(buffer)
-    new_b64 = base64.b64encode(buffer.getvalue()).decode("ascii")
-
-    try:
-        async with _github_async_client(cfg) as client:
-            response = await client.put(
-                _contents_url(cfg),
-                json={
-                    "message": params.commit_message,
-                    "content": new_b64,
-                    "sha": params.blob_sha,
-                    "branch": cfg["branch"],
-                },
-                headers=_auth_headers(cfg),
-            )
-    except httpx.RequestError:
-        raise workflows.WorkflowError("github_api_unavailable") from None
-    _require_ok(response, 200, 201)
-    try:
-        body = response.json()
-        return CommitResult(
-            commit_sha=body["commit"]["sha"],
-            commit_url=body["commit"]["html_url"],
-            file_url=body["content"]["html_url"],
-            new_blob_sha=body["content"]["sha"],
-        )
-    except (ValueError, KeyError, TypeError):
-        raise workflows.WorkflowError("github_unexpected_response", non_retryable=True) from None
+    result = await _testlog_store().write(
+        new_b64, params.blob_sha, params.commit_message
+    )
+    return CommitResult(
+        commit_sha=result.commit_sha,
+        commit_url=result.commit_url,
+        file_url=result.file_url,
+        new_blob_sha=result.new_version,
+    )
 
 
 @workflows.activity(
@@ -544,57 +409,23 @@ async def commit_testlog(params: CommitTestLogInput) -> CommitResult:
 )
 async def verify_testlog(params: VerifyTestLogInput) -> VerifyResult:
     """GET the file back and confirm the committed row is really in it."""
-    import base64
-    import io
-
-    import openpyxl
-
     cfg = _github_config()
-    response = await _get_contents(cfg)
-    try:
-        body = response.json()
-        if body.get("sha") != params.expected_blob_sha:
-            return VerifyResult(verified=False, detail="blob sha changed after commit")
-        workbook = openpyxl.load_workbook(io.BytesIO(base64.b64decode(body["content"])))
-        ws = workbook[cfg["sheet"]]
-        mapping = _require_headers(ws, cfg["header_row"])
-    except workflows.WorkflowError:
-        raise
-    except (KeyError, ValueError, TypeError, OSError):
-        raise workflows.WorkflowError("github_unexpected_response", non_retryable=True) from None
-
+    content_b64, version = await _testlog_store().read()
+    if version != params.expected_blob_sha:
+        return VerifyResult(verified=False, detail="blob sha changed after commit")
+    match = _find_entry(
+        content_b64, params.test_id, params.question, cfg["sheet"], cfg["header_row"]
+    )
     # Publish the post-commit blob, so an update's output points at the workbook as committed.
     published = await publish_testlog_file(
         PublishTestLogFileInput(
-            base64_content=body["content"],
+            base64_content=content_b64,
             file_name=os.path.basename(cfg["path"]),
         )
     )
-
-    id_column = mapping["Test ID"]
-    question_column = mapping["Question received"]
-    for row in ws.iter_rows(min_row=cfg["header_row"] + 1, max_row=ws.max_row):
-        test_id = row[id_column - 1].value if len(row) >= id_column else None
-        if isinstance(test_id, (int, float)) and int(test_id) == params.test_id:
-            question = (
-                row[question_column - 1].value if len(row) >= question_column else None
-            )
-            if question == params.question:
-                return VerifyResult(
-                    verified=True,
-                    detail="row found with matching question",
-                    file_id=published.file_id,
-                    signed_url=published.signed_url,
-                )
-            return VerifyResult(
-                verified=False,
-                detail="row found but question differs",
-                file_id=published.file_id,
-                signed_url=published.signed_url,
-            )
     return VerifyResult(
-        verified=False,
-        detail="row not found in file after commit",
+        verified=match.verified,
+        detail=match.detail,
         file_id=published.file_id,
         signed_url=published.signed_url,
     )

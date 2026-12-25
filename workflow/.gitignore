@@ -26,6 +26,8 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .pytest_cache/
+# Generated on first `uv run`/`uv sync`; deliberately not committed (resolved fresh per machine)
+uv.lock
 
 # IDEs and editors
 .vscode/*

@@ -20,7 +20,7 @@ import pytest
 
 from mistralai.workflows.testing import create_test_worker
 
-from worker.workflows import update_github_log
+from worker.workflows import github_log_client, update_github_log
 from worker.workflows.update_github_log import (
     EXPECTED_HEADERS,
     UpdateGitHubLog,
@@ -115,7 +115,8 @@ class FakeGitHub:
 
 def install_fake_github(monkeypatch: pytest.MonkeyPatch, fake: FakeGitHub) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
-    monkeypatch.setattr(update_github_log, "_github_async_client", fake.client_factory)
+    # The store resolves the client factory in github_log_client's namespace.
+    monkeypatch.setattr(github_log_client, "_github_async_client", fake.client_factory)
 
 
 class FakeAPIError(Exception):

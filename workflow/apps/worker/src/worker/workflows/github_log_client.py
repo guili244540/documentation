@@ -1,13 +1,21 @@
-"""GitHub API plumbing for the test-log worker: config, HTTP client, error mapping."""
+"""GitHub API plumbing for the test-log worker: config, HTTP client, error mapping.
+
+Also holds the storage port (``TestLogStore``) the activities use to read and
+write the test-log workbook, and its single implementation today,
+``GitHubTestLogStore`` (GitHub Contents API, blob sha as the version). A future
+backend (R2, local file) implements the same port and is selected in
+``_testlog_store``.
+"""
 
 from __future__ import annotations
 
 import os
 from datetime import timedelta
 from email.utils import parsedate_to_datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import mistralai.workflows as workflows
+from pydantic import BaseModel
 
 if TYPE_CHECKING:
     import httpx
@@ -107,3 +115,114 @@ def _auth_headers(cfg: dict[str, object]) -> dict[str, str]:
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
+
+
+async def _get_contents(cfg: dict[str, object]) -> "httpx.Response":
+    """GET the workbook file from GitHub; maps network errors, then checks the status."""
+    import httpx
+
+    try:
+        async with _github_async_client(cfg) as client:
+            response = await client.get(
+                _contents_url(cfg),
+                params={"ref": cfg["branch"]},
+                headers=_auth_headers(cfg),
+            )
+    except httpx.RequestError:
+        raise workflows.WorkflowError("github_api_unavailable") from None
+    _require_ok(response, 200)
+    return response
+
+
+class StoreWriteResult(BaseModel):
+    """Outcome of a compare-and-swap write through the storage port."""
+
+    commit_sha: str
+    commit_url: str
+    file_url: str
+    new_version: str
+
+
+class TestLogStore(Protocol):
+    """Storage port for the test-log workbook: content plus an opaque version.
+
+    ``write`` is compare-and-swap on ``version``: a stale version must raise
+    the same conflict error the GitHub 409 maps to, so a retried commit fails
+    honestly instead of overwriting a concurrent write. The version string is
+    opaque to callers; only the implementation interprets it.
+    """
+
+    async def read(self) -> tuple[str, str]:
+        """Return ``(content_b64, version)`` for the current workbook."""
+        ...
+
+    async def write(
+        self, content_b64: str, version: str, message: str
+    ) -> StoreWriteResult:
+        """Replace the workbook when ``version`` is still current."""
+        ...
+
+
+class GitHubTestLogStore:
+    """``TestLogStore`` backed by the GitHub Contents API; the blob sha is the version."""
+
+    def __init__(self, cfg: dict[str, object]) -> None:
+        self._cfg = cfg
+
+    async def read(self) -> tuple[str, str]:
+        response = await _get_contents(self._cfg)
+        try:
+            body = response.json()
+            content_b64: str = body["content"]
+            blob_sha: str = body["sha"]
+            if body.get("encoding") != "base64":
+                raise ValueError("not base64")
+        except (ValueError, KeyError, TypeError):
+            raise workflows.WorkflowError(
+                "github_log_file_too_large_or_unexpected_response", non_retryable=True
+            ) from None
+        return content_b64, blob_sha
+
+    async def write(
+        self, content_b64: str, version: str, message: str
+    ) -> StoreWriteResult:
+        import httpx
+
+        cfg = self._cfg
+        try:
+            async with _github_async_client(cfg) as client:
+                response = await client.put(
+                    _contents_url(cfg),
+                    json={
+                        "message": message,
+                        "content": content_b64,
+                        "sha": version,
+                        "branch": cfg["branch"],
+                    },
+                    headers=_auth_headers(cfg),
+                )
+        except httpx.RequestError:
+            raise workflows.WorkflowError("github_api_unavailable") from None
+        _require_ok(response, 200, 201)
+        try:
+            body = response.json()
+            return StoreWriteResult(
+                commit_sha=body["commit"]["sha"],
+                commit_url=body["commit"]["html_url"],
+                file_url=body["content"]["html_url"],
+                new_version=body["content"]["sha"],
+            )
+        except (ValueError, KeyError, TypeError):
+            raise workflows.WorkflowError(
+                "github_unexpected_response", non_retryable=True
+            ) from None
+
+
+def _testlog_store() -> TestLogStore:
+    """The storage port implementation for the test-log workbook.
+
+    Tests monkeypatch this seam. GitHub is the only implementation today; a
+    future backend (R2, local file) implements ``TestLogStore`` and is
+    selected here.
+    """
+    return GitHubTestLogStore(_github_config())
