@@ -10,8 +10,8 @@ import pytest
 
 import utils.mistral
 from test_update_github_log import FakeFilesAPI, install_fake_files
-from worker.workflows import update_github_log
-from worker.workflows.update_github_log import (
+from worker.workflows import qr_mistral_files
+from worker.workflows.qr_mistral_files import (
     PublishedFile,
     PublishTestLogFileInput,
     publish_testlog_file,
@@ -46,7 +46,7 @@ async def test_upload_returns_file_id_and_signed_url(monkeypatch: pytest.MonkeyP
     assert upload["visibility"] == "workspace"
     assert upload["expiry"] is None  # not sent: the proven upload call omits it
     assert files.signed_urls == [{"file_id": "file-1", "expiry": 1}]  # shortest accepted TTL
-    assert list(update_github_log._published_registry) == ["file-1"]  # registered for the purge
+    assert list(qr_mistral_files._published_registry) == ["file-1"]  # registered for the purge
 
 
 async def test_every_call_uploads_a_fresh_copy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -65,7 +65,7 @@ async def test_every_call_uploads_a_fresh_copy(monkeypatch: pytest.MonkeyPatch) 
     ]
     assert files.deleted == []  # previous uploads are never deleted eagerly
     # Both uploads are registered for the retention purge.
-    assert set(update_github_log._published_registry) == {"file-1", "file-2"}
+    assert set(qr_mistral_files._published_registry) == {"file-1", "file-2"}
 
 
 async def test_signed_url_failure_keeps_the_file_id(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -77,7 +77,7 @@ async def test_signed_url_failure_keeps_the_file_id(monkeypatch: pytest.MonkeyPa
     assert published.file_id == "file-1"
     assert published.signed_url == ""
     assert files.signed_urls == []
-    assert list(update_github_log._published_registry) == ["file-1"]
+    assert list(qr_mistral_files._published_registry) == ["file-1"]
 
 
 async def test_upload_failure_returns_empty_and_registers_nothing(
@@ -88,13 +88,13 @@ async def test_upload_failure_returns_empty_and_registers_nothing(
 
     published = await publish_testlog_file(make_input())
     assert published == PublishedFile()
-    assert update_github_log._published_registry == {}
+    assert qr_mistral_files._published_registry == {}
 
     # A later attempt with the API back up succeeds and is registered for the purge.
     files.fail = False
     published = await publish_testlog_file(make_input())
     assert published.file_id == "file-1"
-    assert list(update_github_log._published_registry) == ["file-1"]
+    assert list(qr_mistral_files._published_registry) == ["file-1"]
 
 
 def test_files_client_prefers_the_files_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -105,8 +105,8 @@ def test_files_client_prefers_the_files_api_key(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(utils.mistral, "mistral_client", lambda: "sa-token-client")
 
     monkeypatch.setenv("FILES_API_KEY", "files-key")
-    assert update_github_log._files_client() == "key-client"
+    assert qr_mistral_files._files_client() == "key-client"
     assert spent == ["files-key"]
 
     monkeypatch.delenv("FILES_API_KEY")
-    assert update_github_log._files_client() == "sa-token-client"
+    assert qr_mistral_files._files_client() == "sa-token-client"

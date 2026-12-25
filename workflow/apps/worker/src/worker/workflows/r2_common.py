@@ -7,7 +7,7 @@ import os
 import mistralai.workflows as workflows
 from pydantic import BaseModel
 
-from worker.workflows.update_github_log import XLSX_MEDIA_TYPE
+from worker.workflows.testlog_workbook import XLSX_MEDIA_TYPE
 
 
 def _r2_config() -> dict[str, str]:

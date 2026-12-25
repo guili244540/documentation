@@ -20,7 +20,7 @@ import pytest
 
 from mistralai.workflows.testing import create_test_worker
 
-from worker.workflows import github_log_client, update_github_log
+from worker.workflows import github_log_client, qr_mistral_files, update_github_log
 from worker.workflows.update_github_log import (
     EXPECTED_HEADERS,
     UpdateGitHubLog,
@@ -185,8 +185,8 @@ class FakeFilesAPI:
 
 
 def install_fake_files(monkeypatch: pytest.MonkeyPatch, fake: FakeFilesAPI) -> None:
-    monkeypatch.setattr(update_github_log, "_files_client", lambda: fake.client())
-    monkeypatch.setattr(update_github_log, "_published_registry", {})
+    monkeypatch.setattr(qr_mistral_files, "_files_client", lambda: fake.client())
+    monkeypatch.setattr(qr_mistral_files, "_published_registry", {})
 
 
 def error_text(error: BaseException) -> str:
@@ -465,4 +465,4 @@ async def test_committed_output_carries_file_id(
     ]
     assert files.deleted == []  # no eager deletion: the purge is the only cleanup
     # Both uploads are registered for the retention purge.
-    assert set(update_github_log._published_registry) == {"file-1", "file-2"}
+    assert set(qr_mistral_files._published_registry) == {"file-1", "file-2"}

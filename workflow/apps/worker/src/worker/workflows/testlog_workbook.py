@@ -16,6 +16,11 @@ if TYPE_CHECKING:
     from worker.workflows.update_github_log import NewTestEntry
 
 
+#: Media type of the log workbook (.xlsx), used as the content type by the
+#: Mistral Files API upload (``qr_mistral_files``) and the R2 backup
+#: (``r2_common``). Defined here because both backends handle this format.
+XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
 #: Headers that must exist on the log sheet, in any column order. A file whose
 #: log sheet is missing any of them is rejected (``unexpected_sheet_structure``).
 EXPECTED_HEADERS = [

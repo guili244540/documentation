@@ -35,7 +35,7 @@ from worker.workflows.sync_testlog_to_r2 import (
     r2_backup_timestamp,
     r2_prune_backups,
 )
-from worker.workflows.update_github_log import XLSX_MEDIA_TYPE
+from worker.workflows.testlog_workbook import XLSX_MEDIA_TYPE
 
 WORKBOOK_PATH = "Response Repository Matrix.xlsx"
 README_PATH = "README.md"
