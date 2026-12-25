@@ -21,7 +21,7 @@ from mistralai.workflows import WorkflowError
 from mistralai.workflows.testing import create_test_worker
 
 from test_update_github_log import CLIENT_TIMEOUT, WORKFLOW_EXECUTION_TIMEOUT
-from worker.workflows import sync_testlog_to_r2, update_github_log
+from worker.workflows import r2_common, sync_testlog_to_r2, update_github_log
 from worker.workflows.sync_testlog_to_r2 import (
     BackupEnvVarsInput,
     BackupFilesInput,
@@ -145,7 +145,7 @@ def install_fake_r2(monkeypatch: pytest.MonkeyPatch, fake: FakeR2, **env_overrid
     env = {**R2_ENV, "R2_ADDITIONAL": FILE_BACKUP_ENV, **env_overrides}
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr(sync_testlog_to_r2, "_r2_client", lambda cfg: fake)
+    monkeypatch.setattr(r2_common, "_r2_client", lambda cfg: fake)
     monkeypatch.setattr(sync_testlog_to_r2, "_backup_timestamp_now", lambda: NOW_TS)
 
 
