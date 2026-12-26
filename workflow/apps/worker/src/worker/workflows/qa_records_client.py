@@ -1,10 +1,10 @@
-"""GitHub API plumbing for the test-log worker: config, HTTP client, error mapping.
+"""GitHub API plumbing for the QA records worker: config, HTTP client, error mapping.
 
-Also holds the storage port (``TestLogStore``) the activities use to read and
-write the test-log workbook, and its single implementation today,
-``GitHubTestLogStore`` (GitHub Contents API, blob sha as the version). A future
+Also holds the storage port (``QaRecordsStore``) the activities use to read and
+write the QA records workbook, and its single implementation today,
+``GitHubQaRecordsStore`` (GitHub Contents API, blob sha as the version). A future
 backend (R2, local file) implements the same port and is selected in
-``_testlog_store``.
+``_qa_records_store``.
 """
 
 from __future__ import annotations
@@ -143,8 +143,8 @@ class StoreWriteResult(BaseModel):
     new_version: str
 
 
-class TestLogStore(Protocol):
-    """Storage port for the test-log workbook: content plus an opaque version.
+class QaRecordsStore(Protocol):
+    """Storage port for the QA records workbook: content plus an opaque version.
 
     ``write`` is compare-and-swap on ``version``: a stale version must raise
     the same conflict error the GitHub 409 maps to, so a retried commit fails
@@ -163,8 +163,8 @@ class TestLogStore(Protocol):
         ...
 
 
-class GitHubTestLogStore:
-    """``TestLogStore`` backed by the GitHub Contents API; the blob sha is the version."""
+class GitHubQaRecordsStore:
+    """``QaRecordsStore`` backed by the GitHub Contents API; the blob sha is the version."""
 
     def __init__(self, cfg: dict[str, object]) -> None:
         self._cfg = cfg
@@ -218,11 +218,11 @@ class GitHubTestLogStore:
             ) from None
 
 
-def _testlog_store() -> TestLogStore:
-    """The storage port implementation for the test-log workbook.
+def _qa_records_store() -> QaRecordsStore:
+    """The storage port implementation for the QA records workbook.
 
     Tests monkeypatch this seam. GitHub is the only implementation today; a
-    future backend (R2, local file) implements ``TestLogStore`` and is
+    future backend (R2, local file) implements ``QaRecordsStore`` and is
     selected here.
     """
-    return GitHubTestLogStore(_github_config())
+    return GitHubQaRecordsStore(_github_config())

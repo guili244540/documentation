@@ -20,13 +20,13 @@ import pytest
 
 from mistralai.workflows.testing import create_test_worker
 
-from worker.workflows import github_log_client, qr_mistral_files, update_github_log
-from worker.workflows.update_github_log import (
+from worker.workflows import qa_records_client, qr_mistral_files, update_qa_records
+from worker.workflows.update_qa_records import (
     EXPECTED_HEADERS,
-    UpdateGitHubLog,
-    commit_testlog,
-    read_testlog,
-    verify_testlog,
+    UpdateQaRecords,
+    commit_qa_records,
+    read_qa_records,
+    verify_qa_records,
 )
 
 WORKFLOW_EXECUTION_TIMEOUT = timedelta(seconds=10)
@@ -99,7 +99,7 @@ class FakeGitHub:
                     "commit": {"sha": "commit-1", "html_url": "https://github.com/commit-1"},
                     "content": {
                         "sha": "blob-2",
-                        "html_url": "https://github.com/TestLog.xlsx",
+                        "html_url": "https://github.com/QaRecords.xlsx",
                     },
                 },
             )
@@ -115,8 +115,8 @@ class FakeGitHub:
 
 def install_fake_github(monkeypatch: pytest.MonkeyPatch, fake: FakeGitHub) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
-    # The store resolves the client factory in github_log_client's namespace.
-    monkeypatch.setattr(github_log_client, "_github_async_client", fake.client_factory)
+    # The store resolves the client factory in qa_records_client's namespace.
+    monkeypatch.setattr(qa_records_client, "_github_async_client", fake.client_factory)
 
 
 class FakeAPIError(Exception):
@@ -210,8 +210,8 @@ def error_text(error: BaseException) -> str:
 async def start_and_run(temporal_env, input: dict) -> dict:
     async with create_test_worker(
         temporal_env,
-        workflows=[UpdateGitHubLog],
-        activities=[read_testlog, commit_testlog, verify_testlog],
+        workflows=[UpdateQaRecords],
+        activities=[read_qa_records, commit_qa_records, verify_qa_records],
     ):
         handle = await temporal_env.client.start_workflow(
             "update-github-log",

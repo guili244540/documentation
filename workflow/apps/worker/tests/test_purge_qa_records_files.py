@@ -9,21 +9,21 @@ import base64
 
 import pytest
 
-from test_update_github_log import FakeFilesAPI, install_fake_files
+from test_update_qa_records import FakeFilesAPI, install_fake_files
 from worker.workflows import qr_mistral_files
 from worker.workflows.qr_mistral_files import (
     PURGE_MAX_AGE,
-    PublishTestLogFileInput,
-    PurgeOldTestLogFilesInput,
-    publish_testlog_file,
-    purge_old_testlog_files,
+    PublishQaRecordsFileInput,
+    PurgeOldQaRecordsFilesInput,
+    publish_qa_records_file,
+    purge_old_qa_records_files,
 )
 
 CONTENT = b"fake-xlsx-bytes"
 
 
-def make_input() -> PublishTestLogFileInput:
-    return PublishTestLogFileInput(
+def make_input() -> PublishQaRecordsFileInput:
+    return PublishQaRecordsFileInput(
         base64_content=base64.b64encode(CONTENT).decode("ascii"),
         file_name="Response Repository Matrix.xlsx",
     )
@@ -48,7 +48,7 @@ async def test_purge_deletes_only_registered_entries_older_than_5_min(
     qr_mistral_files._published_registry.update({"file-old": stale_at, "file-new": clock.now})
     files.existing.update({"file-old", "file-new"})  # both exist remotely
 
-    deleted = await purge_old_testlog_files(PurgeOldTestLogFilesInput())
+    deleted = await purge_old_qa_records_files(PurgeOldQaRecordsFilesInput())
 
     assert deleted == 1
     # Only the registered stale id is deleted — a foreign same-named file would never be listed.
@@ -65,7 +65,7 @@ async def test_purge_with_empty_registry_deletes_nothing(
 
     # Post-restart state: the registry is empty, so the previous upload is orphaned
     # until manual deletion and the purge must not guess via files.list.
-    assert await purge_old_testlog_files(PurgeOldTestLogFilesInput()) == 0
+    assert await purge_old_qa_records_files(PurgeOldQaRecordsFilesInput()) == 0
     assert files.deleted == []
 
 
@@ -77,16 +77,16 @@ async def test_purged_file_is_reuploaded_on_next_publish(
     clock = Clock()
     monkeypatch.setattr(qr_mistral_files, "_now", clock)
 
-    published = await publish_testlog_file(make_input())
+    published = await publish_qa_records_file(make_input())
     assert published.file_id == "file-1"
     clock.now += PURGE_MAX_AGE.total_seconds() + 1
 
-    assert await purge_old_testlog_files(PurgeOldTestLogFilesInput()) == 1
+    assert await purge_old_qa_records_files(PurgeOldQaRecordsFilesInput()) == 1
     assert files.deleted == ["file-1"]
     assert qr_mistral_files._published_registry == {}
 
     # A later read uploads a fresh copy instead of referencing the purged file-1.
-    again = await publish_testlog_file(make_input())
+    again = await publish_qa_records_file(make_input())
     assert again.file_id == "file-2"
     assert len(files.uploads) == 2
 
@@ -101,7 +101,7 @@ async def test_purge_treats_a_404_delete_as_already_gone(
     qr_mistral_files._published_registry["file-old"] = clock.now - PURGE_MAX_AGE.total_seconds() - 1
     files.delete_remotely("file-old")  # deleted manually: the worker's delete will 404
 
-    assert await purge_old_testlog_files(PurgeOldTestLogFilesInput()) == 1
+    assert await purge_old_qa_records_files(PurgeOldQaRecordsFilesInput()) == 1
     assert files.deleted == []  # nothing was actually deleted remotely
     assert qr_mistral_files._published_registry == {}
 
@@ -116,6 +116,6 @@ async def test_failed_delete_keeps_the_entry_for_the_next_tick(
     qr_mistral_files._published_registry["file-old"] = clock.now - PURGE_MAX_AGE.total_seconds() - 1
     files.existing.add("file-old")
 
-    assert await purge_old_testlog_files(PurgeOldTestLogFilesInput()) == 0
+    assert await purge_old_qa_records_files(PurgeOldQaRecordsFilesInput()) == 0
     assert files.deleted == []  # the delete was attempted and failed
     assert list(qr_mistral_files._published_registry) == ["file-old"]

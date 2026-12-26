@@ -1,4 +1,4 @@
-"""Workbook helpers for the test log: sheet structure, Lists values, row writing.
+"""QA records workbook helpers: sheet structure, Lists values, row writing.
 
 The ``_inspect_log`` / ``_apply_entry`` / ``_find_entry`` functions are pure:
 they take and return base64 workbook content and perform no I/O and no
@@ -13,7 +13,7 @@ import mistralai.workflows as workflows
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
-    from worker.workflows.update_github_log import NewTestEntry
+    from worker.workflows.update_qa_records import NewTestEntry
 
 
 #: Media type of the log workbook (.xlsx), used as the content type by the

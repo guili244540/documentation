@@ -20,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 import mistralai.workflows as workflows
 from pydantic import BaseModel
 
-from worker.workflows import update_github_log
+from worker.workflows import update_qa_records
 from worker.workflows.r2_common import (
     _backup_key,
     _content_type,
@@ -35,10 +35,10 @@ from worker.workflows.r2_skills import (
     _skills_client,
 )
 from worker.workflows.r2_prune import PruneBackupsInput, r2_prune_backups
-from worker.workflows.update_github_log import GITHUB_API_RATE_LIMIT
+from worker.workflows.update_qa_records import GITHUB_API_RATE_LIMIT
 
 
-class SyncTestLogToR2Input(BaseModel):
+class SyncQaRecordsToR2Input(BaseModel):
     """``sync-testlog-to-r2`` takes no business input; its configuration is worker env."""
 
 
@@ -61,7 +61,7 @@ class BackedUpEnvVar(BaseModel):
     note: str = ""
 
 
-class SyncTestLogToR2Output(BaseModel):
+class SyncQaRecordsToR2Output(BaseModel):
     backup_ts: str
     files_backed_up: list[BackedUpFile] = []
     files_failed: list[str] = []
@@ -109,7 +109,7 @@ async def _fetch_github_file(
     Returns ``(content, blob_sha, None)`` on success and ``(b"", "", reason)`` on a
     per-file failure (recorded by the caller, does not fail the run). Auth/scope
     errors (401/403) raise non-retryable: they affect every file, not just this one.
-    ``cfg`` is ``update_github_log._github_config()``; the HTTP client goes through
+    ``cfg`` is ``update_qa_records._github_config()``; the HTTP client goes through
     its ``_github_async_client`` seam, which tests monkeypatch.
     """
     import base64
@@ -118,11 +118,11 @@ async def _fetch_github_file(
 
     url = f"/repos/{cfg['owner']}/{cfg['repo']}/contents/{path}"
     try:
-        async with update_github_log._github_async_client(cfg) as client:
+        async with update_qa_records._github_async_client(cfg) as client:
             response = await client.get(
                 url,
                 params={"ref": cfg["branch"]},
-                headers=update_github_log._auth_headers(cfg),
+                headers=update_qa_records._auth_headers(cfg),
             )
     except httpx.RequestError:
         return b"", "", "github_api_unavailable"
@@ -170,7 +170,7 @@ async def r2_backup_files(params: BackupFilesInput) -> BackupFilesResult:
     """Back up every ``file.list`` repo file to R2, best-effort per file.
 
     Each path is GET from GitHub (owner/repo/branch/token from the shared
-    ``update_github_log`` configuration) and put_object to
+    ``update_qa_records`` configuration) and put_object to
     ``<root>/<ts>/<subfolder>/<path>`` in the file section's ``destbucket``. A
     per-file failure (missing file, HTTP error, network, R2 error) is recorded in
     ``failed`` as ``<path>:<reason>`` and does not fail the run; GitHub auth errors
@@ -182,7 +182,7 @@ async def r2_backup_files(params: BackupFilesInput) -> BackupFilesResult:
     file_section = config.file
     if file_section is None:
         return BackupFilesResult()
-    github = update_github_log._github_config()
+    github = update_qa_records._github_config()
     backed_up: list[BackedUpFile] = []
     failed: list[str] = []
     for path in file_section.names:
@@ -343,17 +343,17 @@ async def r2_backup_skills(params: BackupSkillsInput) -> BackupSkillsResult:
 
 
 @workflows.workflow.define(name="sync-testlog-to-r2")
-class SyncTestLogToR2:
+class SyncQaRecordsToR2:
     """Back up the configured repo files, environment variables and Vibe skills to R2."""
 
     @workflows.workflow.entrypoint
-    async def run(self, data: SyncTestLogToR2Input) -> SyncTestLogToR2Output:
+    async def run(self, data: SyncQaRecordsToR2Input) -> SyncQaRecordsToR2Output:
         timestamp = await r2_backup_timestamp(BackupTimestampInput())
         prune = await r2_prune_backups(PruneBackupsInput(now_ts=timestamp.ts))
         files = await r2_backup_files(BackupFilesInput(ts=timestamp.ts))
         envvars = await r2_backup_envvars(BackupEnvVarsInput(ts=timestamp.ts))
         skills = await r2_backup_skills(BackupSkillsInput(ts=timestamp.ts))
-        return SyncTestLogToR2Output(
+        return SyncQaRecordsToR2Output(
             backup_ts=timestamp.ts,
             files_backed_up=files.backed_up,
             files_failed=files.failed,

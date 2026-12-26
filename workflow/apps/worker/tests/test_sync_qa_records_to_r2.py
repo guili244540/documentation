@@ -1,7 +1,7 @@
 """Tests for the ``sync-testlog-to-r2`` workflow and its backup activities.
 
 The GitHub contents API is replaced through the ``_github_async_client`` seam of
-``update_github_log`` (reused via import) and the S3 client through the ``_r2_client``
+``update_qa_records`` (reused via import) and the S3 client through the ``_r2_client``
 seam, so no test reaches the network. Activity tests call the activities directly;
 workflow tests run the full workflow in Temporal's time-skipping test environment.
 """
@@ -20,22 +20,22 @@ from botocore.exceptions import ClientError
 from mistralai.workflows import WorkflowError
 from mistralai.workflows.testing import create_test_worker
 
-from test_update_github_log import CLIENT_TIMEOUT, WORKFLOW_EXECUTION_TIMEOUT
-from worker.workflows import r2_common, sync_testlog_to_r2, update_github_log
-from worker.workflows.sync_testlog_to_r2 import (
+from test_update_qa_records import CLIENT_TIMEOUT, WORKFLOW_EXECUTION_TIMEOUT
+from worker.workflows import r2_common, sync_qa_records_to_r2, update_qa_records
+from worker.workflows.sync_qa_records_to_r2 import (
     BackupEnvVarsInput,
     BackupFilesInput,
     BackupSkillsInput,
     BackupTimestampInput,
     PruneBackupsInput,
-    SyncTestLogToR2,
+    SyncQaRecordsToR2,
     r2_backup_envvars,
     r2_backup_files,
     r2_backup_skills,
     r2_backup_timestamp,
     r2_prune_backups,
 )
-from worker.workflows.testlog_workbook import XLSX_MEDIA_TYPE
+from worker.workflows.qa_records_workbook import XLSX_MEDIA_TYPE
 
 WORKBOOK_PATH = "Response Repository Matrix.xlsx"
 README_PATH = "README.md"
@@ -146,7 +146,7 @@ def install_fake_r2(monkeypatch: pytest.MonkeyPatch, fake: FakeR2, **env_overrid
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(r2_common, "_r2_client", lambda cfg: fake)
-    monkeypatch.setattr(sync_testlog_to_r2, "_backup_timestamp_now", lambda: NOW_TS)
+    monkeypatch.setattr(sync_qa_records_to_r2, "_backup_timestamp_now", lambda: NOW_TS)
 
 
 class FakeGitHubFiles:
@@ -192,7 +192,7 @@ class FakeGitHubFiles:
 
 def install_fake_github_files(monkeypatch: pytest.MonkeyPatch, fake: FakeGitHubFiles) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
-    monkeypatch.setattr(update_github_log, "_github_async_client", fake.client_factory)
+    monkeypatch.setattr(update_qa_records, "_github_async_client", fake.client_factory)
 
 
 def files_input() -> BackupFilesInput:
@@ -779,7 +779,7 @@ class FakeSkillsAPI:
 
 
 def install_fake_skills(monkeypatch: pytest.MonkeyPatch, fake: FakeSkillsAPI) -> None:
-    monkeypatch.setattr(sync_testlog_to_r2, "_skills_client", lambda: fake.client())
+    monkeypatch.setattr(sync_qa_records_to_r2, "_skills_client", lambda: fake.client())
     monkeypatch.setenv("FILES_API_KEY", "files-key")
 
 
@@ -1122,7 +1122,7 @@ async def test_prune_missing_config_is_non_retryable(
 async def start_and_run(temporal_env, input: dict) -> dict:
     async with create_test_worker(
         temporal_env,
-        workflows=[SyncTestLogToR2],
+        workflows=[SyncQaRecordsToR2],
         activities=[
             r2_backup_timestamp,
             r2_prune_backups,

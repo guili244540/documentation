@@ -1,6 +1,6 @@
 """Tests for the ``download-testlog`` workflow against a mocked GitHub API.
 
-The fixtures of ``test_update_github_log`` are reused, so this file exercises the
+The fixtures of ``test_update_qa_records`` are reused, so this file exercises the
 same mocked contents endpoint through the ``_github_async_client`` seam: the GET
 runs for real, nothing reaches the network, and no PUT ever happens.
 """
@@ -13,7 +13,7 @@ import pytest
 
 from mistralai.workflows.testing import create_test_worker
 
-from test_update_github_log import (
+from test_update_qa_records import (
     CLIENT_TIMEOUT,
     WORKFLOW_EXECUTION_TIMEOUT,
     FakeFilesAPI,
@@ -22,15 +22,15 @@ from test_update_github_log import (
     install_fake_github,
     make_workbook_b64,
 )
-from worker.workflows.download_testlog import DownloadTestLog
-from worker.workflows.update_github_log import read_testlog
+from worker.workflows.download_qa_records import DownloadQaRecords
+from worker.workflows.update_qa_records import read_qa_records
 
 
 async def start_and_run(temporal_env, input: dict) -> dict:
     async with create_test_worker(
         temporal_env,
-        workflows=[DownloadTestLog],
-        activities=[read_testlog],
+        workflows=[DownloadQaRecords],
+        activities=[read_qa_records],
     ):
         handle = await temporal_env.client.start_workflow(
             "download-testlog",

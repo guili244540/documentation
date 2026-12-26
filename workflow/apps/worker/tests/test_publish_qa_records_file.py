@@ -9,19 +9,19 @@ import base64
 import pytest
 
 import utils.mistral
-from test_update_github_log import FakeFilesAPI, install_fake_files
+from test_update_qa_records import FakeFilesAPI, install_fake_files
 from worker.workflows import qr_mistral_files
 from worker.workflows.qr_mistral_files import (
     PublishedFile,
-    PublishTestLogFileInput,
-    publish_testlog_file,
+    PublishQaRecordsFileInput,
+    publish_qa_records_file,
 )
 
 CONTENT = b"fake-xlsx-bytes"
 
 
-def make_input() -> PublishTestLogFileInput:
-    return PublishTestLogFileInput(
+def make_input() -> PublishQaRecordsFileInput:
+    return PublishQaRecordsFileInput(
         base64_content=base64.b64encode(CONTENT).decode("ascii"),
         file_name="Response Repository Matrix.xlsx",
     )
@@ -32,7 +32,7 @@ async def test_upload_returns_file_id_and_signed_url(monkeypatch: pytest.MonkeyP
     install_fake_files(monkeypatch, files)
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
 
-    published = await publish_testlog_file(make_input())
+    published = await publish_qa_records_file(make_input())
 
     assert published.file_id == "file-1"
     assert published.signed_url == "https://files.test/signed/file-1?expiry=1"
@@ -53,8 +53,8 @@ async def test_every_call_uploads_a_fresh_copy(monkeypatch: pytest.MonkeyPatch) 
     files = FakeFilesAPI()
     install_fake_files(monkeypatch, files)
 
-    first = await publish_testlog_file(make_input())
-    second = await publish_testlog_file(make_input())  # same bytes: still a fresh upload
+    first = await publish_qa_records_file(make_input())
+    second = await publish_qa_records_file(make_input())  # same bytes: still a fresh upload
 
     assert first.file_id == "file-1"
     assert second.file_id == "file-2"
@@ -72,7 +72,7 @@ async def test_signed_url_failure_keeps_the_file_id(monkeypatch: pytest.MonkeyPa
     files = FakeFilesAPI(fail_sign=True)
     install_fake_files(monkeypatch, files)
 
-    published = await publish_testlog_file(make_input())
+    published = await publish_qa_records_file(make_input())
 
     assert published.file_id == "file-1"
     assert published.signed_url == ""
@@ -86,13 +86,13 @@ async def test_upload_failure_returns_empty_and_registers_nothing(
     files = FakeFilesAPI(fail=True)
     install_fake_files(monkeypatch, files)
 
-    published = await publish_testlog_file(make_input())
+    published = await publish_qa_records_file(make_input())
     assert published == PublishedFile()
     assert qr_mistral_files._published_registry == {}
 
     # A later attempt with the API back up succeeds and is registered for the purge.
     files.fail = False
-    published = await publish_testlog_file(make_input())
+    published = await publish_qa_records_file(make_input())
     assert published.file_id == "file-1"
     assert list(qr_mistral_files._published_registry) == ["file-1"]
 

@@ -1,10 +1,10 @@
-"""Append a test entry to (or update an existing entry of) the test-log workbook in GitHub.
+"""Append a QA record to (or update an existing record of) the QA records workbook in GitHub.
 
-``download-testlog`` is in ``download_testlog.py``; the Mistral Files API
+``download-testlog`` is in ``download_qa_records.py``; the Mistral Files API
 publish/retention operations are in ``qr_mistral_files.py``. The full behavior
 reference (configuration, sheets, run shape) is in the repository README. The
-storage port and its GitHub implementation are in ``github_log_client.py``; the
-pure workbook functions are in ``testlog_workbook.py`` — the activities here
+storage port and its GitHub implementation are in ``qa_records_client.py``; the
+pure workbook functions are in ``qa_records_workbook.py`` — the activities here
 only orchestrate storage reads, workbook transforms and storage writes. Every
 GitHub call happens inside an activity, so the token never crosses the workflow
 boundary.
@@ -18,19 +18,19 @@ from datetime import timedelta
 import mistralai.workflows as workflows
 from pydantic import BaseModel, ConfigDict, Field
 
-from worker.workflows.github_log_client import (
-    # Re-exported for ``sync_testlog_to_r2`` and the tests, which reach these
+from worker.workflows.qa_records_client import (
+    # Re-exported for ``sync_qa_records_to_r2`` and the tests, which reach these
     # seams through this module's namespace.
     _auth_headers,
     _github_async_client,
     _github_config,
-    _testlog_store,
+    _qa_records_store,
 )
 from worker.workflows.qr_mistral_files import (
-    PublishTestLogFileInput,
-    publish_testlog_file,
+    PublishQaRecordsFileInput,
+    publish_qa_records_file,
 )
-from worker.workflows.testlog_workbook import (
+from worker.workflows.qa_records_workbook import (
     # Re-exported for the tests, which import it from this module.
     EXPECTED_HEADERS,
     _apply_entry,
@@ -70,7 +70,7 @@ class NewTestEntry(BaseModel):
     )
 
 
-class UpdateGitHubLogInput(BaseModel):
+class UpdateQaRecordsInput(BaseModel):
     """Input of the ``update-github-log`` workflow.
 
     With ``update_existing`` the workflow updates the row of the explicit
@@ -89,7 +89,7 @@ class UpdateGitHubLogInput(BaseModel):
     )
 
 
-class UpdateGitHubLogOutput(BaseModel):
+class UpdateQaRecordsOutput(BaseModel):
     dry_run: bool
     test_id: int
     message: str
@@ -101,8 +101,8 @@ class UpdateGitHubLogOutput(BaseModel):
     signed_url: str = ""
 
 
-class ReadTestLogInput(BaseModel):
-    """``read_testlog`` takes no business input; its configuration is worker env."""
+class ReadQaRecordsInput(BaseModel):
+    """``read_qa_records`` takes no business input; its configuration is worker env."""
 
 
 class SheetState(BaseModel):
@@ -117,7 +117,7 @@ class SheetState(BaseModel):
     signed_url: str = ""
 
 
-class CommitTestLogInput(BaseModel):
+class CommitQaRecordsInput(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
     base64_content: str
     blob_sha: str
@@ -134,7 +134,7 @@ class CommitResult(BaseModel):
     new_blob_sha: str
 
 
-class VerifyTestLogInput(BaseModel):
+class VerifyQaRecordsInput(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
     expected_blob_sha: str
     test_id: int
@@ -155,13 +155,13 @@ class VerifyResult(BaseModel):
     retry_policy_backoff_coefficient=2.0,
     rate_limit=GITHUB_API_RATE_LIMIT,
 )
-async def read_testlog(_: ReadTestLogInput) -> SheetState:
+async def read_qa_records(_: ReadQaRecordsInput) -> SheetState:
     """GET the workbook: base64 bytes, blob sha and the existing Test IDs."""
     cfg = _github_config()
-    content_b64, blob_sha = await _testlog_store().read()
+    content_b64, blob_sha = await _qa_records_store().read()
     inspection = _inspect_log(content_b64, cfg["sheet"], cfg["header_row"])
-    published = await publish_testlog_file(
-        PublishTestLogFileInput(
+    published = await publish_qa_records_file(
+        PublishQaRecordsFileInput(
             base64_content=content_b64,
             file_name=os.path.basename(cfg["path"]),
         )
@@ -186,7 +186,7 @@ async def read_testlog(_: ReadTestLogInput) -> SheetState:
     retry_policy_max_attempts=1,
     rate_limit=GITHUB_API_RATE_LIMIT,
 )
-async def commit_testlog(params: CommitTestLogInput) -> CommitResult:
+async def commit_qa_records(params: CommitQaRecordsInput) -> CommitResult:
     """Write the entry to the log sheet (append, or update in place) and PUT the workbook."""
     cfg = _github_config()
     new_b64 = _apply_entry(
@@ -199,7 +199,7 @@ async def commit_testlog(params: CommitTestLogInput) -> CommitResult:
         cfg["header_row"],
         cfg["last_row"],
     )
-    result = await _testlog_store().write(
+    result = await _qa_records_store().write(
         new_b64, params.blob_sha, params.commit_message
     )
     return CommitResult(
@@ -217,18 +217,18 @@ async def commit_testlog(params: CommitTestLogInput) -> CommitResult:
     retry_policy_backoff_coefficient=2.0,
     rate_limit=GITHUB_API_RATE_LIMIT,
 )
-async def verify_testlog(params: VerifyTestLogInput) -> VerifyResult:
+async def verify_qa_records(params: VerifyQaRecordsInput) -> VerifyResult:
     """GET the file back and confirm the committed row is really in it."""
     cfg = _github_config()
-    content_b64, version = await _testlog_store().read()
+    content_b64, version = await _qa_records_store().read()
     if version != params.expected_blob_sha:
         return VerifyResult(verified=False, detail="blob sha changed after commit")
     match = _find_entry(
         content_b64, params.test_id, params.question, cfg["sheet"], cfg["header_row"]
     )
     # Publish the post-commit blob, so an update's output points at the workbook as committed.
-    published = await publish_testlog_file(
-        PublishTestLogFileInput(
+    published = await publish_qa_records_file(
+        PublishQaRecordsFileInput(
             base64_content=content_b64,
             file_name=os.path.basename(cfg["path"]),
         )
@@ -242,10 +242,10 @@ async def verify_testlog(params: VerifyTestLogInput) -> VerifyResult:
 
 
 @workflows.workflow.define(name="update-github-log")
-class UpdateGitHubLog:
+class UpdateQaRecords:
     @workflows.workflow.entrypoint
-    async def run(self, data: UpdateGitHubLogInput) -> UpdateGitHubLogOutput:
-        state = await read_testlog(ReadTestLogInput())
+    async def run(self, data: UpdateQaRecordsInput) -> UpdateQaRecordsOutput:
+        state = await read_qa_records(ReadQaRecordsInput())
         entry = data.entry
         question = entry.question.strip()
         test_id = entry.test_id if entry.test_id is not None else state.next_test_id
@@ -266,15 +266,15 @@ class UpdateGitHubLog:
             f"Add test {test_id}: '{question[:80]}' (quality {entry.quality})"
         )
         if data.dry_run:
-            return UpdateGitHubLogOutput(
+            return UpdateQaRecordsOutput(
                 dry_run=True,
                 test_id=test_id,
                 message=f"DRY RUN — would commit: {message}",
                 file_id=state.file_id,
                 signed_url=state.signed_url,
             )
-        commit = await commit_testlog(
-            CommitTestLogInput(
+        commit = await commit_qa_records(
+            CommitQaRecordsInput(
                 base64_content=state.base64_content,
                 blob_sha=state.blob_sha,
                 entry=entry.model_copy(update={"question": question}),
@@ -283,8 +283,8 @@ class UpdateGitHubLog:
                 update_existing=data.update_existing,
             )
         )
-        verify = await verify_testlog(
-            VerifyTestLogInput(
+        verify = await verify_qa_records(
+            VerifyQaRecordsInput(
                 expected_blob_sha=commit.new_blob_sha,
                 test_id=test_id,
                 question=question,
@@ -294,7 +294,7 @@ class UpdateGitHubLog:
             raise workflows.WorkflowError(
                 f"Commit verification failed: {verify.detail}", non_retryable=True
             )
-        return UpdateGitHubLogOutput(
+        return UpdateQaRecordsOutput(
             dry_run=False,
             test_id=test_id,
             message=message,
