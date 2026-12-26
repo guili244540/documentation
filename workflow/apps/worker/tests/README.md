@@ -2,6 +2,42 @@
 
 82 tests, all passing (`82 passed`). "Workflow" tests run the full workflow in Temporal's time-skipping test environment; "activity" tests call the activity directly against a fake Files API; "entrypoint" tests exercise the worker process's signal handling.
 
+## Running locally
+
+**Test suite — no credentials needed, everything external is mocked:**
+
+```bash
+cd workflow && bash tools/uv.sh run --all-packages pytest apps/worker
+```
+
+**Pure workbook logic — no services:** `qa_records_workbook.py` (`_inspect_log`, `_apply_entry`, `_find_entry`) is pure openpyxl code. A runnable demo is saved at `workflow/tools/workbook_demo.py`; it reads the workbook through the simple relative path `../Response Repository Matrix.xlsx`, so run it with the fixed `cd workflow` command:
+
+```bash
+cd workflow && bash tools/uv.sh run --all-packages python tools/workbook_demo.py
+```
+
+It prints the headers, existing/next Test IDs, applies a demo entry in memory, and verifies the round trip. Nothing touches disk or the network — `_apply_entry` returns the modified workbook as base64 in memory; to persist, decode and write to a copy.
+
+**Quick-test a workflow end-to-end** — starts a real worker and executes via Mistral's hosted control plane (there is no local workflow engine). Prerequisites: an app-root `workflow/.env` (gitignored) holding `MISTRAL_API_KEY`, `WORKFLOWS_BASE_URL`, `DEPLOYMENT_NAME`, plus the credentials the activities touch — `GITHUB_TOKEN` and `FILES_API_KEY` for the log workflows, `R2_*` and `R2_ADDITIONAL` for `sync-testlog-to-r2`:
+
+```bash
+cd workflow/apps/worker
+bash ../../tools/uv.sh run --all-packages python \
+  ../../.agents/skills/capability-workflows/scripts/test_workflow.py \
+  src/worker/workflows/update_qa_records.py \
+  --input '{"entry": {"question": "Example question?", "quality": 4}, "dry_run": true}'
+```
+
+**Dev mode with hot reload** — restarts the worker on every file save; requires the Mistral CLI:
+
+```bash
+cd workflow && mistral apps dev --filter worker --json
+```
+
+Safety: real runs write to the configured GitHub repo/branch and R2 buckets. `"dry_run": true` still reads the workbook and publishes to the Files API but writes nothing to GitHub; for full runs, point `GITHUB_LOG_OWNER`/`GITHUB_LOG_REPO`/`GITHUB_LOG_BRANCH` at a scratch repo first.
+
+## Test inventory
+
 | # | Test | File | Level | Purpose | What it verifies |
 |---|------|------|-------|---------|------------------|
 | 1 | test_download_returns_current_workbook | test_download_qa_records.py | workflow | Download workflow happy path | Returns file name, blob sha, next_test_id=2, existing ids, size; no base64_content in the result; nothing written back |
