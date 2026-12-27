@@ -1,10 +1,6 @@
-"""QA records workbook helpers: sheet structure, Lists values, row writing.
-
-The ``_inspect_log`` / ``_apply_entry`` / ``_find_entry`` functions are pure:
-they take and return base64 workbook content and perform no I/O and no
-environment reads, so the storage backend can change without touching them.
-"""
-
+# Pure helpers for reading and writing the QA test log spreadsheet (XLSX):
+# inspect headers and test IDs, validate entries against the Lists sheet,
+# and append or update rows while preserving formatting and dropdowns.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -15,10 +11,6 @@ from pydantic import BaseModel
 if TYPE_CHECKING:
     from worker.workflows.update_qa_records import NewTestEntry
 
-
-#: Media type of the log workbook (.xlsx), used as the content type by the
-#: Mistral Files API upload (``qr_mistral_files``) and the R2 backup
-#: (``r2_common``). Defined here because both backends handle this format.
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 #: Headers that must exist on the log sheet, in any column order. A file whose

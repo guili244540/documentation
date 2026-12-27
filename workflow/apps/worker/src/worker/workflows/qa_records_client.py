@@ -1,12 +1,6 @@
-"""GitHub API plumbing for the QA records worker: config, HTTP client, error mapping.
-
-Also holds the storage port (``QaRecordsStore``) the activities use to read and
-write the QA records workbook, and its single implementation today,
-``GitHubQaRecordsStore`` (GitHub Contents API, blob sha as the version). A future
-backend (R2, local file) implements the same port and is selected in
-``_qa_records_store``.
-"""
-
+# Storage layer for the QA records workbook: reads and writes the Excel test
+# log stored in GitHub via the Contents API, with compare-and-swap writes so
+# concurrent workflow runs can't overwrite each other.
 from __future__ import annotations
 
 import os

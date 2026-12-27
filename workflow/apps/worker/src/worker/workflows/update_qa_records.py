@@ -1,15 +1,6 @@
-"""Append a QA record to (or update an existing record of) the QA records workbook in GitHub.
-
-``download-testlog`` is in ``download_qa_records.py``; the Mistral Files API
-publish/retention operations are in ``qr_mistral_files.py``. The full behavior
-reference (configuration, sheets, run shape) is in the repository README. The
-storage port and its GitHub implementation are in ``qa_records_client.py``; the
-pure workbook functions are in ``qa_records_workbook.py`` — the activities here
-only orchestrate storage reads, workbook transforms and storage writes. Every
-GitHub call happens inside an activity, so the token never crosses the workflow
-boundary.
-"""
-
+# Implements the ``update-github-log`` workflow: appends (or updates) a QA test
+# entry in the Excel log stored in GitHub, verifies the commit landed, and
+# returns the commit details plus a signed URL to the updated workbook.
 from __future__ import annotations
 
 import os

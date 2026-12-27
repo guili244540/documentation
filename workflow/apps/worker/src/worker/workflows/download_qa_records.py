@@ -1,9 +1,6 @@
-"""Read-only sibling of ``update-github-log``: return the QA records workbook's metadata
-plus the Mistral Files API ``file_id`` and ``signed_url`` so the chat can offer the
-workbook as a download. Goes through the same ``read_qa_records`` activity; the workbook
-bytes are not returned inline.
-"""
-
+# Implements the ``download-testlog`` workflow: reads the current QA test log
+# state and returns its metadata (file name, checksum, size, test IDs, signed
+# URL) so callers can fetch or inspect the latest QA run artifact.
 from __future__ import annotations
 
 import base64

@@ -1,18 +1,6 @@
-"""Back up configured GitHub repo files, env vars and Vibe skills to Cloudflare R2.
-
-Standalone sibling of ``update-github-log``: every run copies each item listed in the
-``R2_ADDITIONAL`` env var (``file``/``skill``/``envvar``/``envvarnodisplay`` sections)
-into the run's timestamped folder ``<destfolder>/<ts>/`` in the configured R2 buckets,
-and prunes old folders per the retention policy. The full configuration, layout and
-output reference lives in the repository README (``sync-testlog-to-r2`` section);
-shared R2 plumbing is in ``r2_common.py`` and retention pruning in ``r2_prune.py``.
-
-Run shape (deterministic workflow, side effects in activities):
-``r2_backup_timestamp`` → ``r2_prune_backups`` → ``r2_backup_files`` →
-``r2_backup_envvars`` → ``r2_backup_skills``. Credentials and variable contents never
-appear in results or logs.
-"""
-
+# Implements the ``sync-testlog-to-r2`` workflow: backs up configured repo
+# files, environment variables and Vibe skills to R2 under one timestamped
+# folder per run, and prunes old backups first.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta

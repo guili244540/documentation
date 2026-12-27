@@ -1,15 +1,6 @@
-"""Mistral Files API operations for the QA records workbook: publish and retention purge.
-
-``publish-testlog-file`` uploads the workbook so the chat can offer it as a
-download (``file_id`` plus a short-lived ``signed_url``); ``purge-testlog-files``
-is the retention cron that deletes the worker's own uploads older than
-``PURGE_MAX_AGE``. Both live here together because they share the
-process-local ``_published_registry``: the purge only ever deletes uploads
-this process registered. The storage port lives in ``qa_records_client.py``,
-the workbook logic in ``qa_records_workbook.py``; the orchestrating activities
-are in ``update_qa_records.py``.
-"""
-
+# Publishes the QA test log workbook to Mistral's Files API and hands out a
+# short-lived signed URL, plus a cron that deletes uploads older than 30
+# minutes so stale links don't linger.
 from __future__ import annotations
 
 import os
@@ -68,12 +59,6 @@ async def _refresh_signed_url(client: object, published: PublishedFile, logger) 
 
 
 def _files_client() -> object:
-    """The Mistral client for Files API calls. Tests monkeypatch this seam.
-
-    Prefers ``FILES_API_KEY`` (a workspace API key bound as a deployment secret): the worker's
-    service-account token is scoped to the Workflows control plane and the public Files API
-    refuses it with 401/403. Falls back to the app's own credential when no key is bound.
-    """
     from utils.mistral import mistral_client, mistral_client_with_api_key
 
     api_key = os.environ.get("FILES_API_KEY", "").strip()
@@ -89,20 +74,6 @@ def _files_client() -> object:
     retry_policy_backoff_coefficient=2.0,
 )
 async def publish_qa_records_file(params: PublishQaRecordsFileInput) -> PublishedFile:
-    """Upload the workbook to the Mistral Files API; return its ``file_id`` and ``signed_url``.
-
-    The upload is authenticated by ``FILES_API_KEY`` when bound (the worker's service-account
-    token is scoped to the Workflows control plane and ``/v1/files`` refuses it) and published
-    with workspace visibility, so any workspace member can download it with their own token from
-    ``/v1/files/{file_id}/content`` — ``file_id`` alone is not a capability. A short-lived signed
-    URL (shortest TTL the API accepts) is minted next to it for clickable chat links. Every call
-    uploads a fresh copy — no caching, no eager deletion of previous uploads — so each returned
-    link has the full retention window; the retention purge is the only cleanup and bounds the
-    effective link lifetime to ≤ 35 min. Every upload is registered for the purge. A Mistral API
-    call, so it stays out of ``GITHUB_API_RATE_LIMIT``. Any upload failure resolves to an empty
-    ``PublishedFile`` so the inline artifact path keeps working; a signed-URL failure only
-    empties ``signed_url``; the key/token never appears in the result or the logs.
-    """
     import base64
     import structlog
 
@@ -150,16 +121,6 @@ class PurgeOldQaRecordsFilesInput(BaseModel):
     retry_policy_backoff_coefficient=2.0,
 )
 async def purge_old_qa_records_files(_: PurgeOldQaRecordsFilesInput) -> int:
-    """Delete the worker-registered Files API uploads older than ``PURGE_MAX_AGE``; return the count.
-
-    Only ids in the process-local registry are ever deleted — ``files.list`` is never used to
-    select deletions, so foreign files (even same-named ones) are untouched. A 404 on delete
-    means the file is already gone (e.g. deleted manually outside the worker): the entry is
-    dropped from the registry. Best-effort:
-    any other delete failure is logged (error class + HTTP status, never the key) and the entry
-    stays registered for the next tick. A Mistral API call, so it stays out of
-    ``GITHUB_API_RATE_LIMIT``.
-    """
     import structlog
 
     logger = structlog.get_logger("workflows.purge_old_qa_records_files")
@@ -200,13 +161,6 @@ class PurgeQaRecordsFilesInput(BaseModel):
 
 @workflows.workflow.define(name="purge-testlog-files")
 class PurgeQaRecordsFiles:
-    """Retention cron (R8/C11): purge the worker's Files API uploads older than 30 min.
-
-    The schedule itself is not declared here — ``@workflow.define(schedules=...)`` is deprecated
-    and the worker registers no schedules (see ``entrypoints/worker.py``); the ``*/5 * * * *``
-    schedule on the ``update-github-log-worker`` deployment is created through the Workflows
-    schedules API (the app's ``schedules`` command) at deploy time.
-    """
 
     @workflows.workflow.entrypoint
     async def run(self, data: PurgeQaRecordsFilesInput) -> int:
