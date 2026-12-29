@@ -91,7 +91,7 @@ A single Python worker (`workflow/apps/worker`) built on Mistral Workflows serve
 
 ### Worker test suite
 
-82 tests, all passing (`82 passed`). "Workflow" tests run the full workflow in Temporal's time-skipping test environment; "activity" tests call the activity directly against a fake Files API; "entrypoint" tests exercise the worker process's signal handling. The full per-test table lives in [`workflow/apps/worker/tests/README.md`](workflow/apps/worker/tests/README.md).
+The full per-test table as well as how to launch the worker locally lives in [`workflow/apps/worker/tests/README.md`](workflow/apps/worker/tests/README.md).
 
 ## Deploying the worker on Mistral AI Studio
 

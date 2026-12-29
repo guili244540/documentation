@@ -1,0 +1,17 @@
+{
+  "entry": {
+    "question": "E2E test — how do I log a QA entry from a chat?",
+    "quality": 4,
+    "service_team": "CFU",
+    "prompt_used": "Explain how to append a row to the QA test log workbook.",
+    "mistral_answer": "Use the update-github-log workflow with your question and a quality rating.",
+    "error_category": "Wrong tone / wording",
+    "correction_level": "Minor wording",
+    "human_edited_answer": "Use the update-github-log workflow to append your question and quality rating to the Test Log sheet.",
+    "outcome": "Used after editing",
+    "validated_for_reuse": true,
+    "prompt_review_count": 2
+  },
+  "commit_message": "E2E test entry (safe to delete)",
+  "dry_run": false
+}
