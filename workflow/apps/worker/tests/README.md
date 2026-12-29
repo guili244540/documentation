@@ -18,15 +18,33 @@ cd workflow && bash tools/uv.sh run --all-packages python tools/workbook_demo.py
 
 It prints the headers, existing/next Test IDs, applies a demo entry in memory, and verifies the round trip. Nothing touches disk or the network — `_apply_entry` returns the modified workbook as base64 in memory; to persist, decode and write to a copy.
 
-**Quick-test a workflow end-to-end** — starts a real worker and executes via Mistral's hosted control plane (there is no local workflow engine). Prerequisites: an app-root `workflow/.env` (gitignored) holding `MISTRAL_API_KEY`, `WORKFLOWS_BASE_URL`, `DEPLOYMENT_NAME`, plus the credentials the activities touch — `GITHUB_TOKEN` and `FILES_API_KEY` for the log workflows, `R2_*` and `R2_ADDITIONAL` for `sync-testlog-to-r2`:
+**Quick-test a workflow end-to-end** — starts a real worker process locally, which then connects to Mistral's cloud-hosted Temporal-like control plane to execute the workflow for real.
+There's no way to run the workflow engine locally (there is no local workflow engine); the orchestration always happens on Mistral's servers.
+Prerequisites: an app-root `workflow/.env` (gitignored) holding `MISTRAL_API_KEY`, `WORKFLOWS_BASE_URL`, `DEPLOYMENT_NAME`, plus the credentials the activities touch — `GITHUB_TOKEN` and `FILES_API_KEY` for the log workflows, `R2_*` and `R2_ADDITIONAL` for `sync-testlog-to-r2`:
+
+Dry-run example (reads the workbook and publishes to the Files API, writes nothing to GitHub):
 
 ```bash
 cd workflow/apps/worker
 bash ../../tools/uv.sh run --all-packages python \
-  ../../.agents/skills/capability-workflows/scripts/test_workflow.py \
+  ../../tools/test_workflow.py \
   src/worker/workflows/update_qa_records.py \
   --input '{"entry": {"question": "Example question?", "quality": 4}, "dry_run": true}'
 ```
+
+Write example (appends a real row to the configured GitHub branch, then verifies the commit; categorical values must match the workbook's `Lists` sheet). The input lives in `workflow/tools/e2e_update_qa_records.json`; `--input` takes an inline JSON string only, so the file is passed through the shell:
+
+```bash
+cd workflow/apps/worker
+bash ../../tools/uv.sh run --all-packages python \
+  ../../tools/test_workflow.py \
+  src/worker/workflows/update_qa_records.py \
+  --input "$(cat ../../tools/e2e_update_qa_records.json)"
+```
+
+The script at `workflow/tools/test_workflow.py` is a **local patched copy** of the vendored `.agents/skills/capability-workflows/scripts/test_workflow.py`. The patch passes `run_as=RunAs.DEPLOYMENT` to `get_mistral_client()` — the vendored original defaults to `RunAs.AUTO`, which requires a workflow context and raises `run_as=AUTO requires a workflow context` when called from a standalone script. The vendored file is replaced on capability upgrades; this copy survives them. Re-sync with the vendored original when the capability updates.
+
+**Debug in VS Code** — `workflow/.vscode/launch.json` (committed) provides *E2E update-github-log (dry run)* and *E2E update-github-log (write)* configurations. Open `workflow/` as the workspace root, sync the venv once (`bash tools/uv.sh sync --all-packages`), then F5. The write configuration inlines the same JSON as `tools/e2e_update_qa_records.json` (launch.json has no shell substitution). Breakpoints in activity code are hit — the worker runs in the debugged process; breakpoints inside `@workflow.define` classes can be unreliable due to the SDK's determinism sandbox.
 
 **Dev mode with hot reload** — restarts the worker on every file save; requires the Mistral CLI:
 

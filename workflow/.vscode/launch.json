@@ -1,0 +1,50 @@
+{
+    // Requires the workflow/ directory open as the VS Code workspace root and the venv synced once:
+    //   bash tools/uv.sh sync --all-packages
+    // The env package loads workflow/.env automatically, whatever the cwd.
+    // Breakpoints in activity code (apps/worker/src/worker/workflows/*.py) are hit: the worker
+    // runs in this same process. Breakpoints inside @workflow.define classes can be unreliable
+    // because the SDK re-imports workflow code in its determinism sandbox.
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "E2E update-github-log (dry run)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/tools/test_workflow.py",
+            "cwd": "${workspaceFolder}/apps/worker",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "console": "integratedTerminal",
+            "args": [
+                "src/worker/workflows/update_qa_records.py",
+                "--input",
+                "{\"entry\": {\"question\": \"Example question?\", \"quality\": 4}, \"dry_run\": true}"
+            ],
+            "env": {
+                // tools/uv.sh unsets AGENT: the workflows SDK reads that unprefixed name at
+                // import time, and a shell that exports it breaks every run that imports the SDK.
+                "AGENT": null
+            }
+        },
+        {
+            "name": "E2E update-github-log (write)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/tools/test_workflow.py",
+            "cwd": "${workspaceFolder}/apps/worker",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "console": "integratedTerminal",
+            "args": [
+                "src/worker/workflows/update_qa_records.py",
+                "--input",
+                // Same content as tools/e2e_update_qa_records.json, inlined: launch.json args
+                // have no shell substitution, so "$(cat ...)" is not available here.
+                // Each run appends a new row (next free Test ID) on the configured branch.
+                "{\"entry\": {\"question\": \"E2E test — how do I log a QA entry from a chat?\", \"quality\": 4, \"service_team\": \"CFU\", \"prompt_used\": \"Explain how to append a row to the QA test log workbook.\", \"mistral_answer\": \"Use the update-github-log workflow with your question and a quality rating.\", \"error_category\": \"Wrong tone / wording\", \"correction_level\": \"Minor wording\", \"human_edited_answer\": \"Use the update-github-log workflow to append your question and quality rating to the Test Log sheet.\", \"outcome\": \"Used after editing\", \"validated_for_reuse\": true, \"prompt_review_count\": 2}, \"commit_message\": \"E2E test entry (safe to delete)\", \"dry_run\": false}"
+            ],
+            "env": {
+                "AGENT": null
+            }
+        }
+    ]
+}
